@@ -19,7 +19,7 @@
             "url": "https://codeload.github.com/dc190/ManifestHub/zip/refs/heads/<appid>",
             "success_code": 200,
             "unavailable_code": 404,
-            "enabled": false
+            "enabled": true
         },
         {
             "name": "Ryuu",

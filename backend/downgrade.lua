@@ -122,6 +122,9 @@ local function decode_payload(payload_json)
         return nil, "payloadJson is too large"
     end
 
+    if not plugin_utils.looks_like_json(payload_json) then
+        return nil, "payloadJson is not valid JSON"
+    end
     local ok, payload = pcall(cjson.decode, payload_json)
     if not ok or type(payload) ~= "table" then
         return nil, "payloadJson is not valid JSON"

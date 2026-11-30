@@ -241,7 +241,8 @@ function steam_utils.list_installed_games()
 end
 
 function steam_utils.open_game_folder(path)
-    if not path or path == "" or not fs.exists(path) then return false end
+    if type(path) ~= "string" or path == "" or path:find('["\r\n]') then return false end
+    if not fs.exists(path) or not fs.is_directory(path) then return false end
     
     -- In Windows, explorer accepts backslashes
     path = path:gsub("/", "\\")

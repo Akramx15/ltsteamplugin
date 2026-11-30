@@ -3,30 +3,38 @@ local config = require("config")
 
 local http_client = {}
 
+local function copy_options(options)
+    local copy = {}
+    if type(options) == "table" then
+        for k, v in pairs(options) do
+            copy[k] = v
+        end
+    end
+    copy.timeout = copy.timeout or config.HTTP_TIMEOUT_SECONDS
+    return copy
+end
+
 function http_client.get(url, options)
-    options = options or {}
-    options.timeout = options.timeout or config.HTTP_TIMEOUT_SECONDS
-    return m_http.get(url, options)
+    return m_http.get(url, copy_options(options))
 end
 
 function http_client.head(url, options)
-    options = options or {}
-    options.timeout = options.timeout or config.HTTP_TIMEOUT_SECONDS
-    -- If Millennium m_http supports method override, we could use m_http.request, but let's assume m_http.head exists or use get with method = HEAD
+    local opts = copy_options(options)
     if type(m_http.head) == "function" then
-        return m_http.head(url, options)
+        return m_http.head(url, opts)
     end
-    -- Fallback to standard request if head doesn't exist
-    options.method = "HEAD"
-    return m_http.get(url, options)
+    opts.method = "HEAD"
+    if type(m_http.request) == "function" then
+        return m_http.request(url, opts)
+    end
+    return m_http.get(url, opts)
 end
 
 function http_client.post(url, options)
-    options = options or {}
-    options.timeout = options.timeout or config.HTTP_TIMEOUT_SECONDS
-    local data = options.data
-    options.data = nil
-    return m_http.post(url, data, options)
+    local opts = copy_options(options)
+    local data = opts.data
+    opts.data = nil
+    return m_http.post(url, data, opts)
 end
 
 return http_client

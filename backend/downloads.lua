@@ -42,48 +42,82 @@ end
 
 function downloads.get_add_status(appid)
     if type(appid) == "string" then appid = tonumber(appid) end
-    
+    if not appid then return { success = false, error = "Invalid appid" } end
+
     local dest_root = utils.ensure_temp_download_dir()
     local state_file = fs.join(dest_root, tostring(appid) .. "_state.json")
-    
+    local dest_path = fs.join(dest_root, tostring(appid) .. ".zip")
+    local extract_dir = fs.join(dest_root, "extracted_" .. tostring(appid))
+
     if fs.exists(state_file) then
         local content = m_utils.read_file(state_file)
         if content and content ~= "" then
-            local success, data = pcall(cjson.decode, content)
-            if success and type(data) == "table" and data.status then
-                if (data.status == "downloading" or data.status == "extracting")
-                    and _state_file_age(state_file) > STALE_DOWNLOAD_SECONDS then
-                    pcall(fs.remove, state_file)
-                    _set_download_state(appid, { status = "failed", success = false,
-                        errorCode = "timeout",
-                        error = "timeout: انتهت مهلة التنزيل - اغلقت النافذة او تعطلت، جرّب مرة ثانية" })
-                else
-                    _set_download_state(appid, { status = data.status, error = data.error })
-                end
-
-                if data.status == "extracted" then
-                    -- Background script finished! Complete the installation synchronously.
-                    local dest_path = fs.join(dest_root, tostring(appid) .. ".zip")
-                    local extract_dir = fs.join(dest_root, "extracted_" .. tostring(appid))
-                    local apiName = _get_download_state(appid).currentApi or "Unknown"
-                    
-                    local ok, res = pcall(downloads._finalize_install_lua, appid, extract_dir, dest_path, apiName)
-                    if not ok then
-                        _set_download_state(appid, { status = "failed", error = tostring(res) })
+            if utils.looks_like_json(content) then
+                local success, data = pcall(cjson.decode, content)
+                if success and type(data) == "table" and data.status then
+                    if (data.status == "downloading" or data.status == "extracting")
+                        and _state_file_age(state_file) > STALE_DOWNLOAD_SECONDS then
+                        pcall(fs.remove, state_file)
+                        pcall(fs.remove, dest_path)
+                        pcall(fs.remove_all, extract_dir)
+                        _set_download_state(appid, { status = "failed", success = false,
+                            errorCode = "timeout",
+                            error = "timeout: انتهت مهلة التنزيل - اغلقت النافذة او تعطلت، جرّب مرة ثانية" })
+                    else
+                        _set_download_state(appid, { status = data.status, error = data.error })
                     end
-                    
-                    -- Cleanup background script files
-                    pcall(fs.remove, state_file)
-                    pcall(fs.remove, fs.join(dest_root, tostring(appid) .. "_dl.ps1"))
-                    pcall(fs.remove, fs.join(dest_root, tostring(appid) .. "_dl.sh"))
-                elseif data.status == "failed" then
-                    pcall(fs.remove, state_file)
+
+                    if data.status == "extracted" then
+                        -- Background script finished! Complete the installation synchronously.
+                        local apiName = _get_download_state(appid).currentApi or "Unknown"
+
+                        local ok, res = pcall(downloads._finalize_install_lua, appid, extract_dir, dest_path, apiName)
+                        if not ok then
+                            _set_download_state(appid, { status = "failed", error = tostring(res) })
+                        end
+
+                        -- Cleanup background script files
+                        pcall(fs.remove, state_file)
+                        pcall(fs.remove, fs.join(dest_root, tostring(appid) .. "_dl.ps1"))
+                        pcall(fs.remove, fs.join(dest_root, tostring(appid) .. "_dl.sh"))
+                    elseif data.status == "failed" then
+                        pcall(fs.remove, state_file)
+                        pcall(fs.remove, dest_path)
+                        pcall(fs.remove_all, extract_dir)
+                        _set_download_state(appid, {
+                            status = "failed",
+                            success = false,
+                            error = data.error or "فشل التنزيل أو فك الضغط من المصدر",
+                        })
+                    end
                 end
+            elseif _state_file_age(state_file) > 5 then
+                pcall(fs.remove, state_file)
+                pcall(fs.remove, dest_path)
+                pcall(fs.remove_all, extract_dir)
+                _set_download_state(appid, {
+                    status = "failed",
+                    success = false,
+                    error = "تعذّرت قراءة حالة التنزيل، جرّب مرة ثانية",
+                })
             end
+        elseif _state_file_age(state_file) > STALE_DOWNLOAD_SECONDS then
+            pcall(fs.remove, state_file)
+            pcall(fs.remove, dest_path)
+            pcall(fs.remove_all, extract_dir)
+            _set_download_state(appid, { status = "failed", success = false,
+                errorCode = "timeout",
+                error = "timeout: انتهت مهلة التنزيل - اغلقت النافذة او تعطلت، جرّب مرة ثانية" })
         end
     end
 
     return { success = true, state = _get_download_state(appid) }
+end
+
+local function _match_set_manifest_id(line)
+    if type(line) ~= "string" then return nil end
+    local lower = line:lower()
+    return lower:match('^%s*setmanifestid%s*%(%s*(%d+)%s*,%s*["\'](%d+)["\']')
 end
 
 -- Verifies a provider bundle before anything is written: the .lua must exist and every
@@ -105,11 +139,14 @@ local function _verify_bundle(appid, extract_dir)
         end
     end
     if not lua_path then return { ok = false, code = "no_lua" } end
-    local text = m_utils.read_file(lua_path) or ""
+    local text = (m_utils.read_file(lua_path) or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
     local need, have = 0, 0
-    for depot, mid in text:gmatch("setManifestid%(%s*(%d+)%s*,%s*\"(%d+)\"") do
-        need = need + 1
-        if manifests[depot .. "_" .. mid] then have = have + 1 end
+    for line in text:gmatch("[^\n]+") do
+        local depot, mid = _match_set_manifest_id(line)
+        if depot then
+            need = need + 1
+            if manifests[depot .. "_" .. mid] then have = have + 1 end
+        end
     end
     -- Measured on real bundles: ManifestHub3's lua references more depots than it ships manifests for
     -- (2211170: 3/5, 730: 14/16) yet installs fine, so a missing pair is not a failure. Only a bundle
@@ -140,44 +177,43 @@ function downloads._finalize_install_lua(appid, extract_dir, dest_path, api_name
     local base_path = steam_utils.detect_steam_install_path()
     local target_dir = fs.join(base_path, "config", "stplug-in")
     if not fs.exists(target_dir) then fs.create_directories(target_dir) end
-    
+
     local depot_cache = fs.join(base_path, "depotcache")
     if not fs.exists(depot_cache) then fs.create_directories(depot_cache) end
-    
+
     local target_lua = fs.join(target_dir, tostring(appid) .. ".lua")
-    local extracted_lua_path = nil
-    
+    local extracted_lua_path = check.lua_path
+
     local success_list, files = pcall(fs.list_recursive, extract_dir)
     if success_list and files then
         for _, entry in ipairs(files) do
-            if entry.is_directory then goto continue end
-            if entry.name:match("%.manifest$") then
+            if not entry.is_directory and entry.name:match("%.manifest$") then
                 local dest_man = fs.join(depot_cache, entry.name)
                 local content = m_utils.read_file(entry.path)
-                if content then m_utils.write_file(dest_man, content) end
+                if content then
+                    local wrote = m_utils.write_file(dest_man, content)
+                    if not wrote then
+                        logger.warn("LuaTools: Failed to write manifest " .. tostring(dest_man))
+                    end
+                end
             end
-            if entry.name == tostring(appid) .. ".lua" then
-                extracted_lua_path = entry.path
-            elseif not extracted_lua_path and entry.name:match("^%d+%.lua$") then
-                extracted_lua_path = entry.path
-            end
-            ::continue::
         end
     end
-    
+
     if extracted_lua_path and fs.exists(extracted_lua_path) then
         local text = m_utils.read_file(extracted_lua_path)
         if text then
+            text = text:gsub("\r\n", "\n"):gsub("\r", "\n")
             local new_lines = {}
-            for source_line in text:gmatch("([^\n]*)\n?") do
+            for source_line in (text .. "\n"):gmatch("([^\n]*)\n") do
                 local line = source_line
                 -- Pin a depot only when its manifest is really in depotcache. A commented
                 -- setManifestid makes Steam fetch that depot from its servers, which a
                 -- licence-less app cannot do: "Failed building depot dependency
                 -- (Invalid content configuration)".
-                local depot, gid = line:match('^%s*setManifestid%(%s*(%d+)%s*,%s*"(%d+)"')
+                local depot, gid = _match_set_manifest_id(line)
                 if depot and not fs.exists(fs.join(depot_cache, depot .. "_" .. gid .. ".manifest")) then
-                    line = line:gsub("^(%s*)(setManifestid)", "%1-- %2")
+                    line = line:gsub("^(%s*)(%a+)", "%1-- %2", 1)
                 end
                 table.insert(new_lines, line)
             end
@@ -187,7 +223,7 @@ function downloads._finalize_install_lua(appid, extract_dir, dest_path, api_name
             _set_download_state(appid, { installedPath = target_lua })
         end
     end
-    
+
     pcall(fs.remove_all, extract_dir)
     pcall(fs.remove, dest_path)
     if not fs.exists(target_lua) then
@@ -208,14 +244,17 @@ function downloads.get_activation_checks(appid)
         return { success = true, installed = false, checks = { lua = false } }
     end
     local depot_cache = fs.join(base, "depotcache")
-    local text = m_utils.read_file(lua_path) or ""
+    local text = (m_utils.read_file(lua_path) or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
     local need, have, missing = 0, 0, {}
-    for depot, mid in text:gmatch("setManifestid%(%s*(%d+)%s*,%s*\"(%d+)\"") do
-        need = need + 1
-        if fs.exists(fs.join(depot_cache, depot .. "_" .. mid .. ".manifest")) then
-            have = have + 1
-        else
-            table.insert(missing, tonumber(depot))
+    for line in text:gmatch("[^\n]+") do
+        local depot, mid = _match_set_manifest_id(line)
+        if depot then
+            need = need + 1
+            if fs.exists(fs.join(depot_cache, depot .. "_" .. mid .. ".manifest")) then
+                have = have + 1
+            else
+                table.insert(missing, tonumber(depot))
+            end
         end
     end
     return { success = true, installed = true,
@@ -223,17 +262,32 @@ function downloads.get_activation_checks(appid)
                         manifests = { have = have, need = need, missing = missing } } }
 end
 
+local function _is_download_in_flight(appid)
+    local dest_root = utils.ensure_temp_download_dir()
+    local state_file = fs.join(dest_root, tostring(appid) .. "_state.json")
+    if not fs.exists(state_file) then return false end
+    local prev = utils.decode_json(m_utils.read_file(state_file) or "") or {}
+    return (prev.status == "downloading" or prev.status == "extracting")
+        and _state_file_age(state_file) < STALE_DOWNLOAD_SECONDS
+end
+
 local function _launch_async_download(appid, url, dest_path, extract_dir)
+    if type(url) ~= "string" or not (url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://") or url:find('["\r\n]') then
+        error("Invalid download URL")
+    end
+
     local is_windows = m_utils.getenv("OS") == "Windows_NT"
     local dest_root = utils.ensure_temp_download_dir()
     local state_file = fs.join(dest_root, tostring(appid) .. "_state.json")
-    
+
+    pcall(fs.remove, dest_path)
+    pcall(fs.remove_all, extract_dir)
+    fs.create_directories(extract_dir)
     m_utils.write_file(state_file, '{"status": "downloading"}')
-    if not fs.exists(extract_dir) then fs.create_directories(extract_dir) end
-    
+
     if is_windows then
         local cmd = string.format(
-            'cmd.exe /C start "Akram\'s Downloader" cmd.exe /C "color 0B && echo Akram\'s is downloading the requested files... && echo Please keep this window open until it closes automatically. && echo. && (echo {"status": "downloading"} > "%s" && "%%SystemRoot%%/System32/curl.exe" -# -L -A "discord(dot)gg/luatools" "%s" -o "%s" && echo {"status": "extracting"} > "%s" && echo. && echo Extracting files... && "%%SystemRoot%%/System32/tar.exe" -xf "%s" -C "%s" && echo {"status": "extracted"} > "%s") || (echo. && echo ERROR: Download or extraction failed! && echo {"status": "failed"} > "%s" && "%%SystemRoot%%/System32/timeout.exe" /t 5)"',
+            'cmd.exe /C start "Akram\'s Downloader" cmd.exe /C "color 0B && echo Akram\'s is downloading the requested files... && echo Please keep this window open until it closes automatically. && echo. && (echo {"status": "downloading"} > "%s" && "%%SystemRoot%%/System32/curl.exe" -f -# -L -A "discord(dot)gg/luatools" "%s" -o "%s" && echo {"status": "extracting"} > "%s" && echo. && echo Extracting files... && "%%SystemRoot%%/System32/tar.exe" -xf "%s" -C "%s" && echo {"status": "extracted"} > "%s") || (echo. && echo ERROR: Download or extraction failed! && echo {"status": "failed"} > "%s" && "%%SystemRoot%%/System32/timeout.exe" /t 5)"',
             state_file, url, dest_path, state_file, dest_path, extract_dir, state_file, state_file
         )
         m_utils.exec(cmd)
@@ -248,23 +302,62 @@ local function _launch_async_download(appid, url, dest_path, extract_dir)
     end
 end
 
+local function _check_api_available(api, appid, morrenus_api_key)
+    local name = api.name or "Unknown"
+    local template = api.url or ""
+    local success_code = tonumber(api.success_code) or 200
+    local unavailable_code = tonumber(api.unavailable_code) or 404
+
+    if string.find(template, "<moapikey>") then
+        if not morrenus_api_key or morrenus_api_key == "" then return nil end
+        template = template:gsub("<moapikey>", morrenus_api_key)
+    end
+    if string.find(template, "<apikey>") then
+        if not api.api_key or api.api_key == "" then return nil end
+        template = template:gsub("<apikey>", api.api_key)
+    end
+
+    local url = template:gsub("<appid>", tostring(appid))
+    local available = false
+
+    if string.lower(name) == "morrenus" then
+        local status_url = "https://hubcapmanifest.com/api/v1/status/" .. tostring(appid) .. "?api_key=" .. tostring(morrenus_api_key)
+        local resp = http_client.get(status_url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
+        if resp and resp.status == success_code then
+            if resp.body and utils.looks_like_json(resp.body) then
+                local st = utils.decode_json(resp.body)
+                available = st.manifest_file_exists ~= false and st.available ~= false
+            else
+                available = true
+            end
+        end
+    else
+        local resp = http_client.head(url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
+        if resp and resp.status == success_code then
+            available = true
+        elseif not resp or (resp.status ~= unavailable_code and resp.status ~= 401 and resp.status ~= 403) then
+            local get_resp = http_client.get(url, {
+                headers = { ["User-Agent"] = config.USER_AGENT, ["Range"] = "bytes=0-0" },
+                timeout = 5,
+            })
+            if get_resp and (get_resp.status == success_code or get_resp.status == 206) then
+                available = true
+            end
+        end
+    end
+
+    return { name = name, available = available, url = url }
+end
+
 function downloads.start_add_via_luatools_from_url(appid, url, apiName)
     if type(appid) == "string" then appid = tonumber(appid) end
     if not appid then return { success = false, error = "Invalid appid" } end
 
     logger.log("LuaTools: StartAddViaLuaToolsFromUrl appid=" .. tostring(appid) .. " api=" .. tostring(apiName))
 
-    do
-        local dest_root = utils.ensure_temp_download_dir()
-        local state_file = fs.join(dest_root, tostring(appid) .. "_state.json")
-        if fs.exists(state_file) then
-            local prev = utils.decode_json(m_utils.read_file(state_file) or "") or {}
-            if (prev.status == "downloading" or prev.status == "extracting")
-                and _state_file_age(state_file) < STALE_DOWNLOAD_SECONDS then
-                logger.log("LuaTools: add already running for " .. tostring(appid) .. "; ignoring duplicate click")
-                return { success = true, already = true }
-            end
-        end
+    if _is_download_in_flight(appid) then
+        logger.log("LuaTools: add already running for " .. tostring(appid) .. "; ignoring duplicate click")
+        return { success = true, already = true }
     end
     _set_download_state(appid, { status = "downloading", currentApi = apiName, bytesRead = 0, totalBytes = 0 })
 
@@ -290,6 +383,10 @@ function downloads.start_add_via_luatools(appid)
     if not appid then return { success = false, error = "Invalid appid" } end
 
     logger.log("LuaTools: StartAddViaLuaTools appid=" .. tostring(appid))
+    if _is_download_in_flight(appid) then
+        logger.log("LuaTools: add already running for " .. tostring(appid) .. "; ignoring duplicate click")
+        return { success = true, already = true }
+    end
     _set_download_state(appid, { status = "queued", bytesRead = 0, totalBytes = 0 })
 
     local apis = api_manifest.load_api_manifest()
@@ -304,55 +401,18 @@ function downloads.start_add_via_luatools(appid)
     local morrenus_api_key = settings_manager.get_morrenus_api_key()
 
     local ok, res = pcall(function()
-        -- Note: For auto-add we only try the FIRST valid URL without verifying it via a synchronous HTTP request,
-        -- because verifying it synchronously would defeat the purpose of async downloads.
-        -- We assume CheckApisForApp already verified availability before user clicked this!
         local target_url = nil
         local target_name = nil
         for _, api in ipairs(apis) do
-            local name = api.name or "Unknown"
-            local template = api.url or ""
-            local success_code = tonumber(api.success_code) or 200
-
-            if string.find(template, "<moapikey>") then
-                if not morrenus_api_key or morrenus_api_key == "" then goto continue end
-                template = template:gsub("<moapikey>", morrenus_api_key)
-            end
-            if string.find(template, "<apikey>") then
-                if not api.api_key or api.api_key == "" then goto continue end
-                template = template:gsub("<apikey>", api.api_key)
-            end
-            
-            local url = template:gsub("<appid>", tostring(appid))
-            
-            local success = false
-            if string.lower(name) == "morrenus" then
-                local status_url = "https://hubcapmanifest.com/api/v1/status/" .. tostring(appid) .. "?api_key=" .. tostring(morrenus_api_key)
-                local s_resp = http_client.get(status_url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
-                if s_resp and s_resp.status == success_code then
-                    success = true
-                end
-            else
-                local resp = http_client.head(url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
-                if resp and resp.status == success_code then
-                    success = true
-                else
-                    local get_resp = http_client.get(url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
-                    if get_resp and get_resp.status == success_code then
-                        success = true
-                    end
-                end
-            end
-            
-            if success then
-                target_url = url
-                target_name = name
+            local checked = _check_api_available(api, appid, morrenus_api_key)
+            if checked and checked.available then
+                target_url = checked.url
+                target_name = checked.name
                 break
             end
-            ::continue::
         end
         if not target_url then error("Not available on any API") end
-        
+
         _set_download_state(appid, { status = "downloading", currentApi = target_name })
         _launch_async_download(appid, target_url, dest_path, extract_dir)
     end)
@@ -379,57 +439,14 @@ function downloads.check_apis_for_app(appid)
     local morrenus_api_key = settings_manager.get_morrenus_api_key()
 
     for _, api in ipairs(apis) do
-        local name = api.name or "Unknown"
-        local template = api.url or ""
-        local success_code = tonumber(api.success_code) or 200
-
-        if string.find(template, "<moapikey>") then
-            if not morrenus_api_key or morrenus_api_key == "" then
-                goto continue
-            end
-            template = template:gsub("<moapikey>", morrenus_api_key)
+        local checked = _check_api_available(api, appid, morrenus_api_key)
+        if checked then
+            table.insert(results, {
+                name = checked.name,
+                available = checked.available,
+                url = checked.available and checked.url or nil,
+            })
         end
-        if string.find(template, "<apikey>") then
-            if not api.api_key or api.api_key == "" then
-                goto continue
-            end
-            template = template:gsub("<apikey>", api.api_key)
-        end
-
-        local url = template:gsub("<appid>", tostring(appid))
-        local available = false
-
-        if string.lower(name) == "morrenus" then
-            local status_url = "https://hubcapmanifest.com/api/v1/status/" .. tostring(appid) .. "?api_key=" .. tostring(morrenus_api_key)
-            local resp = http_client.get(status_url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
-            if resp and resp.status == success_code then
-                available = true
-            end
-        else
-            local success = false
-            local resp = http_client.head(url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
-            if resp and resp.status == success_code then
-                success = true
-            else
-                -- Fallback to GET if HEAD fails
-                local get_resp = http_client.get(url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
-                if get_resp and get_resp.status == success_code then
-                    success = true
-                end
-            end
-            
-            if success then
-                available = true
-            end
-        end
-
-        table.insert(results, {
-            name = name,
-            available = available,
-            url = available and url or nil
-        })
-        
-        ::continue::
     end
 
     return { success = true, results = results }

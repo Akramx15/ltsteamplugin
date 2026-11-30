@@ -40,13 +40,15 @@ end
 function utils.read_json(path)
     local content = utils.read_text(path)
     if content == "" then return {} end
-    local success, data = pcall(cjson.decode, content)
-    if success then
-        return data
+    if utils.looks_like_json(content) then
+        local success, data = pcall(cjson.decode, content)
+        if success then
+            return data
+        end
     end
     local backup_path = tostring(path) .. ".backup"
     local backup = m_utils.read_file(backup_path)
-    if backup and backup ~= "" then
+    if backup and backup ~= "" and utils.looks_like_json(backup) then
         local backup_ok, backup_data = pcall(cjson.decode, backup)
         if backup_ok then
             pcall(fs.remove, path)
@@ -90,7 +92,10 @@ function utils.looks_like_json(text)
 end
 
 function utils.decode_json(text)
-    if not text or text == "" then return {} end
+    if type(text) ~= "string" or text == "" then return {} end
+    if text:sub(1, 3) == "\239\187\191" then
+        text = text:sub(4)
+    end
     if not utils.looks_like_json(text) then return {} end
     local success, data = pcall(cjson.decode, text)
     if success then return data else return {} end
@@ -109,6 +114,9 @@ function utils.encode_json(data)
             table.insert(lines, '            "url": ' .. cjson.encode(api.url or ""):gsub("\\/", "/") .. ',')
             table.insert(lines, '            "success_code": ' .. tostring(api.success_code or 200) .. ',')
             table.insert(lines, '            "unavailable_code": ' .. tostring(api.unavailable_code or 404) .. ',')
+            if api.api_key ~= nil then
+                table.insert(lines, '            "api_key": ' .. cjson.encode(tostring(api.api_key)) .. ',')
+            end
             table.insert(lines, '            "enabled": ' .. tostring(api.enabled ~= false))
             
             if i == #data.api_list then
@@ -197,11 +205,13 @@ end
 
 function utils.count_apis(text)
     if not text or text == "" then return 0 end
-    local success, data = pcall(cjson.decode, text)
-    if success and type(data) == "table" and type(data.api_list) == "table" then
-        local count = 0
-        for _ in pairs(data.api_list) do count = count + 1 end
-        return count
+    if utils.looks_like_json(text) then
+        local success, data = pcall(cjson.decode, text)
+        if success and type(data) == "table" and type(data.api_list) == "table" then
+            local count = 0
+            for _ in pairs(data.api_list) do count = count + 1 end
+            return count
+        end
     end
     -- Fallback simple string match count for '"name"'
     local _, count = text:gsub('"name"', '"name"')
@@ -227,9 +237,11 @@ function utils.normalize_manifest_text(text)
         end
     end
 
-    local success = pcall(cjson.decode, content)
-    if success then
-        return content
+    if utils.looks_like_json(content) then
+        local success = pcall(cjson.decode, content)
+        if success then
+            return content
+        end
     end
     return text
 end

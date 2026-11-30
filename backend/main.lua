@@ -345,14 +345,18 @@ function RemoveApi(params, contentScriptQuery)
     return json_ok(res)
 end
 
-function RenameApi(params, contentScriptQuery)
+function RenameApi(arg1, arg2, arg3)
     local old_name, new_name
-    if type(params) == "table" then
-        new_name = params.new_name
-        old_name = params.old_name or params.apiName or params.name
+    if type(arg1) == "table" then
+        new_name = arg1.new_name
+        old_name = arg1.old_name or arg1.apiName or arg1.name
+    elseif arg3 ~= nil then
+        -- JS passes { old_name, new_name, contentScriptQuery } -> alphabetical: (contentScriptQuery, new_name, old_name)
+        new_name = arg2
+        old_name = arg3
     else
-        -- If somehow positional
-        old_name = params
+        old_name = arg1
+        new_name = arg2
     end
     local ok, res = pcall(api_manifest.rename_api, tostring(old_name or ""), tostring(new_name or ""))
     if not ok then return json_err(res) end
@@ -365,7 +369,7 @@ function ReorderApis(params, contentScriptQuery)
         names = params.apiNames
     end
     -- Millennium's Lua bridge doesn't deep-deserialize nested JSON arrays/objects
-    if type(names) == "string" then
+    if type(names) == "string" and utils.looks_like_json(names) then
         local ok, parsed = pcall(cjson.decode, names)
         if ok and type(parsed) == "table" then
             names = parsed
@@ -399,16 +403,17 @@ function CheckApisForApp(appid)
     return json_ok(res)
 end
 
-function GetMorrenusStats(api_key, force_refresh)
+function GetMorrenusStats(api_key, contentScriptQuery, force_refresh)
     if type(api_key) == "table" then
         force_refresh = api_key.force_refresh
         api_key = api_key.api_key
     end
-    api_key = tostring(api_key or "")
+    api_key = tostring(api_key or ""):gsub("%s+", "")
     if api_key == "" then return json_err("api_key required") end
+    if api_key:find("[^%w_%-]") then return json_err("invalid api_key format") end
     local endpoint = "https://hubcapmanifest.com/api/v1/user/stats?api_key=" .. api_key
     local ok, resp = pcall(http_client.get, endpoint, { timeout = 10 })
-    if ok and resp and resp.status == 200 then
+    if ok and resp and resp.status == 200 and type(resp.body) == "string" and utils.looks_like_json(resp.body) then
         return resp.body -- already JSON string
     end
     return json_err("request failed")
@@ -433,17 +438,52 @@ function StartAddViaLuaToolsFromUrl(apiName, appid, contentScriptQuery, url)
     return json_ok(res)
 end
 
-function GetIconDataUrl()
-    -- Python read an icon file from the public dir and base64-encoded it
-    local icon_path = fs.join(paths.get_plugin_dir(), "public", "luatools-icon.png")
-    if fs.exists(icon_path) then
-        local content = m_utils.read_file(icon_path)
-        if content then
-            return json_ok({ success = true, dataUrl = "data:image/png;base64," ..
-            (m_utils.base64_encode and m_utils.base64_encode(content) or "") })
-        end
+local _ICON_DATA_URL_CACHE = nil
+
+local function _base64_encode_lua(data)
+    local b = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local out = {}
+    local len = #data
+    for i = 1, len, 3 do
+        local c1, c2, c3 = data:byte(i, i + 2)
+        local n = c1 * 65536 + (c2 or 0) * 256 + (c3 or 0)
+        local b1 = math.floor(n / 262144) % 64 + 1
+        local b2 = math.floor(n / 4096) % 64 + 1
+        local b3 = math.floor(n / 64) % 64 + 1
+        local b4 = n % 64 + 1
+        out[#out + 1] = b:sub(b1, b1)
+        out[#out + 1] = b:sub(b2, b2)
+        out[#out + 1] = c2 and b:sub(b3, b3) or "="
+        out[#out + 1] = c3 and b:sub(b4, b4) or "="
     end
-    return json_ok({ success = false, error = "icon not found" })
+    return table.concat(out)
+end
+
+function GetIconDataUrl()
+    if _ICON_DATA_URL_CACHE then
+        return json_ok({ success = true, dataUrl = _ICON_DATA_URL_CACHE })
+    end
+    local icon_path = fs.join(paths.get_plugin_dir(), "public", "luatools-icon.png")
+    if not fs.exists(icon_path) then
+        return json_ok({ success = false, error = "icon not found" })
+    end
+    local ok_read, content = pcall(m_utils.read_file, icon_path)
+    if not ok_read or type(content) ~= "string" or content == "" then
+        return json_ok({ success = false, error = "icon read failed" })
+    end
+    local b64 = ""
+    if type(m_utils.base64_encode) == "function" then
+        local ok_enc, encoded = pcall(m_utils.base64_encode, content)
+        if ok_enc and type(encoded) == "string" then b64 = encoded end
+    end
+    if b64 == "" then
+        b64 = _base64_encode_lua(content)
+    end
+    if b64 == "" then
+        return json_ok({ success = false, error = "icon encode failed" })
+    end
+    _ICON_DATA_URL_CACHE = "data:image/png;base64," .. b64
+    return json_ok({ success = true, dataUrl = _ICON_DATA_URL_CACHE })
 end
 
 function GetGamesDatabase()
@@ -489,6 +529,10 @@ end
 
 function DeleteLuaToolsForApp(appid)
     if type(appid) == "table" then appid = appid.appid end
+    appid = tonumber(appid)
+    if not appid or appid < 1 or appid ~= math.floor(appid) then
+        return json_err("Invalid appid")
+    end
     local base = steam_utils.detect_steam_install_path()
     local target_dir = fs.join(base, "config", "stplug-in")
     local candidates = {
@@ -542,14 +586,23 @@ end
 
 function UninstallFix(appid)
     if type(appid) == "table" then appid = appid.appid end
+    if type(fixes.uninstall_fix) ~= "function" then
+        return json_ok({ success = false, error = "Not yet implemented" })
+    end
     local ok, res = pcall(fixes.uninstall_fix, tonumber(appid))
     if not ok then return json_err(res) end
     return json_ok(res)
 end
 
-function UnFixGame(appid, installPath, fixDate)
+function UnFixGame(appid, contentScriptQuery, arg3, arg4)
+    local installPath, fixDate
     if type(appid) == "table" then
         installPath = appid.installPath; fixDate = appid.fixDate; appid = appid.appid
+    elseif arg4 ~= nil then
+        -- { appid, installPath, fixDate, contentScriptQuery } -> (appid, contentScriptQuery, fixDate, installPath)
+        fixDate = arg3; installPath = arg4
+    else
+        installPath = arg3
     end
     -- Stub - unfix logic not yet ported
     return json_ok({ success = false, error = "Not yet implemented" })
@@ -605,8 +658,10 @@ function GetInstalledSteamGames(contentScriptQuery)
     return json_ok(res)
 end
 
-function OpenGameFolder(path)
-    if type(path) == "table" then path = path.path end
+function OpenGameFolder(arg1, arg2)
+    -- JS passes { path, contentScriptQuery } -> alphabetical: (contentScriptQuery, path)
+    local path = arg2 ~= nil and arg2 or arg1
+    if type(arg1) == "table" then path = arg1.path end
     local ok, success = pcall(steam_utils.open_game_folder, tostring(path or ""))
     if ok and success then
         return json_ok({ success = true })
@@ -614,10 +669,12 @@ function OpenGameFolder(path)
     return json_ok({ success = false, error = "Failed to open path" })
 end
 
-function OpenExternalUrl(url)
-    if type(url) == "table" then url = url.url end
+function OpenExternalUrl(arg1, arg2)
+    -- JS passes { url, contentScriptQuery } -> alphabetical: (contentScriptQuery, url)
+    local url = arg2 ~= nil and arg2 or arg1
+    if type(arg1) == "table" then url = arg1.url end
     url = tostring(url or "")
-    if not (url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://") then
+    if not (url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://") or url:find('["\r\n%s]') then
         return json_err("Invalid URL")
     end
     local is_win = (m_utils.getenv("OS") or ""):find("Windows") ~= nil
@@ -688,11 +745,16 @@ function GetThemes()
     local themes_array = {}
 
     if fs.exists(themes_json_path) then
-        local success, data = pcall(cjson.decode, utils.read_text(themes_json_path))
-        if success and type(data) == "table" then
-            themes_array = data
+        local text = utils.read_text(themes_json_path)
+        if utils.looks_like_json(text) then
+            local success, data = pcall(cjson.decode, text)
+            if success and type(data) == "table" then
+                themes_array = data
+            else
+                logger.warn("GetThemes failed to decode themes.json")
+            end
         else
-            logger.warn("GetThemes failed to decode themes.json")
+            logger.warn("GetThemes: themes.json is not valid JSON")
         end
     else
         logger.warn("GetThemes: themes.json not found")
@@ -707,6 +769,10 @@ function ApplySettingsChanges(changes)
     local payload = nil
 
     if type(changes) == "string" and changes ~= "" then
+        if not utils.looks_like_json(changes) then
+            logger.warn("ApplySettingsChanges: changes string is not JSON")
+            return json_err("Invalid JSON payload")
+        end
         -- Try to decode the JSON string
         local ok, decoded = pcall(cjson.decode, changes)
         if not ok then
@@ -717,6 +783,7 @@ function ApplySettingsChanges(changes)
         if type(decoded) == "table" and decoded.changes then
             payload = decoded.changes
         elseif type(decoded) == "table" and type(decoded.changesJson) == "string" then
+            if not utils.looks_like_json(decoded.changesJson) then return json_err("Invalid JSON payload") end
             local ok2, inner = pcall(cjson.decode, decoded.changesJson)
             if ok2 then payload = inner else return json_err("Invalid JSON payload") end
         else
@@ -727,6 +794,7 @@ function ApplySettingsChanges(changes)
         if changes.changes then
             payload = changes.changes
         elseif type(changes.changesJson) == "string" then
+            if not utils.looks_like_json(changes.changesJson) then return json_err("Invalid JSON payload") end
             local ok2, inner = pcall(cjson.decode, changes.changesJson)
             if ok2 then payload = inner else return json_err("Invalid JSON payload") end
         else
@@ -759,12 +827,14 @@ function GetAvailableLocales()
     return json_ok({ success = true, locales = locs })
 end
 
-function GetTranslations(language)
-    -- Handle both {language="en"} table and plain string argument
-    if type(language) == "table" then
-        language = language.language or language.lang
+function GetTranslations(arg1, arg2)
+    -- JS passes { language, contentScriptQuery } -> alphabetical: (contentScriptQuery, language)
+    local language = arg2 ~= nil and arg2 or arg1
+    if type(arg1) == "table" then
+        language = arg1.language or arg1.lang
     end
-    language = tostring(language or locales_mod.DEFAULT_LOCALE)
+    language = tostring(language or "")
+    if language == "" then language = locales_mod.DEFAULT_LOCALE end
 
     local ok, strings = pcall(function()
         return locales_mod.get_locale_manager():get_locale_strings(language)

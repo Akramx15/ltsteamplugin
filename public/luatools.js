@@ -90,7 +90,8 @@
             scroll-margin: 20px;
         }
     `;
-  document.head.appendChild(gamepadCSS);
+  const styleRoot = document.head || document.documentElement;
+  if (styleRoot) styleRoot.appendChild(gamepadCSS);
 
   // Gamepad Navigation System
   // ALL LuaTools overlays that should block Steam navigation
@@ -100,9 +101,11 @@
     ".luatools-fixes-results-overlay",
     ".luatools-loading-fixes-overlay",
     ".luatools-unfix-overlay",
+    ".luatools-custom-api-overlay",
     ".luatools-settings-manager-overlay",
     ".luatools-alert-overlay",
     ".luatools-confirm-overlay",
+    ".luatools-downgrade-game-picker-overlay",
     ".luatools-downgrade-overlay",
     ".luatools-loadedapps-overlay",
   ];
@@ -122,6 +125,7 @@
       RB: 5,
       LT: 6,
       RT: 7,
+      BACK: 8,
       SELECT: 8,
       START: 9,
       L3: 10,
@@ -150,7 +154,7 @@
       y: 0,
     },
     buttonStates: {},
-    animationFrameId: null,
+    pollTimer: null,
   };
 
   // duplicated from main code thing for reliability
@@ -166,6 +170,7 @@
     if (userAgent.includes("Valve Steam Gamepad")) score += 2;
     if (userAgent.includes("Valve Steam Client")) score -= 2;
     if (htmlClasses.includes("touch")) score += 1;
+    if (/\/gamepad(\/|$)/.test(window.location.pathname)) score += 3;
     return score > 0;
   }
 
@@ -182,9 +187,7 @@
     console.log("[Gamepad] Gamepad conectado en Millennium:", event.gamepad.id);
     state.gamepadConnected = true;
     state.gamepadIndex = event.gamepad.index;
-    if (!state.animationFrameId) {
-      pollGamepad();
-    }
+    startPolling();
     // Don't scan immediately - only scan when an overlay is opened
     // scanFocusableElements() will be called by the overlay's setTimeout
   }
@@ -194,21 +197,34 @@
     if (state.gamepadIndex === event.gamepad.index) {
       state.gamepadConnected = false;
       state.gamepadIndex = null;
-      if (state.animationFrameId) {
-        cancelAnimationFrame(state.animationFrameId);
-        state.animationFrameId = null;
-      }
+      stopPolling();
     }
   }
 
-  function scanFocusableElements() {
+  // Pick the visually topmost visible overlay (highest z-index, breaking ties by DOM order).
+  function activeOverlay() {
+    const overlays = document.querySelectorAll(OVERLAY_SELECTOR_STRING);
+    let top = null;
+    let topZ = -Infinity;
+    for (let i = 0; i < overlays.length; i++) {
+      const el = overlays[i];
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const z = parseInt(window.getComputedStyle(el).zIndex, 10);
+      const effectiveZ = isNaN(z) ? 0 : z;
+      if (effectiveZ >= topZ) {
+        topZ = effectiveZ;
+        top = el;
+      }
+    }
+    return top;
+  }
+
+  function scanFocusableElements(keepFocus) {
     if (!isBigPictureMode()) return;
 
-    // Only scan if there's a LuaTools overlay active
-    const activeOverlay = document.querySelector(OVERLAY_SELECTOR_STRING);
-
-    if (!activeOverlay) {
-      console.log("[Gamepad] No LuaTools overlay active, skipping scan");
+    const overlay = activeOverlay();
+    if (!overlay) {
       state.focusableElements = [];
       state.currentFocusIndex = 0;
       return;
@@ -226,8 +242,8 @@
       ".focusable:not([disabled])",
     ].join(", ");
 
-    // Use querySelectorAll on the overlay, not the whole document
-    const elements = Array.from(activeOverlay.querySelectorAll(selectors));
+    const previous = state.focusableElements[state.currentFocusIndex];
+    const elements = Array.from(overlay.querySelectorAll(selectors));
     state.focusableElements = elements.filter(function (el) {
       const rect = el.getBoundingClientRect();
       const style = window.getComputedStyle(el);
@@ -240,11 +256,14 @@
       );
     });
 
-    console.log(
-      "[Gamepad] Scanned " +
-        state.focusableElements.length +
-        " focusable elements inside overlay",
-    );
+    // Keep the user on the same control across rescans while menus finish populating.
+    const previousIndex =
+      keepFocus && previous ? state.focusableElements.indexOf(previous) : -1;
+    if (previousIndex >= 0) {
+      state.currentFocusIndex = previousIndex;
+      previous.classList.add("active-focus");
+      return;
+    }
 
     if (state.focusableElements.length > 0) {
       focusElement(0);
@@ -284,10 +303,12 @@
     }
     state.lastNavigationTime = now;
 
-    if (state.focusableElements.length === 0) {
-      scanFocusableElements();
-      return;
-    }
+    // Refresh focusables as menus render asynchronously; if unscanned, focus the first item without skipping.
+    const previous = state.focusableElements[state.currentFocusIndex];
+    const known = state.focusableElements.length;
+    scanFocusableElements(known > 0);
+    if (!known) return;
+    if (previous && state.focusableElements.indexOf(previous) === -1) return;
 
     let newIndex = state.currentFocusIndex;
 
@@ -300,9 +321,11 @@
         break;
       case "left":
         newIndex = findElementInDirection("left");
+        if (newIndex === state.currentFocusIndex) newIndex--;
         break;
       case "right":
         newIndex = findElementInDirection("right");
+        if (newIndex === state.currentFocusIndex) newIndex++;
         break;
     }
 
@@ -356,9 +379,44 @@
         }
         break;
 
+      // B, X and Back close the topmost LuaTools overlay instead of letting Steam navigate back.
       case CONFIG.buttonMap.B:
-        // B button disabled - users should use modal buttons
-        console.log("[Gamepad] B button pressed - ignoring");
+      case CONFIG.buttonMap.X:
+      case CONFIG.buttonMap.BACK:
+        if (window.__LuaToolsCloseTopOverlay) {
+          window.__LuaToolsCloseTopOverlay();
+        }
+        break;
+
+      // Bumpers jump to the first / last control in the active overlay.
+      case CONFIG.buttonMap.LB:
+        if (activeOverlay()) {
+          scanFocusableElements(true);
+          if (state.focusableElements.length > 0) focusElement(0);
+        }
+        break;
+
+      case CONFIG.buttonMap.RB:
+        if (activeOverlay()) {
+          scanFocusableElements(true);
+          if (state.focusableElements.length > 0) {
+            focusElement(state.focusableElements.length - 1);
+          }
+        }
+        break;
+
+      // START opens the LuaTools menu when there is no active overlay.
+      case CONFIG.buttonMap.START:
+        if (!activeOverlay()) {
+          const headerBtn = document.querySelector(
+            "button.luatools-header-button:not(.luatools-downgrade-library-button)",
+          );
+          if (headerBtn) {
+            headerBtn.click();
+          } else if (window.__LuaToolsOpenMenu) {
+            window.__LuaToolsOpenMenu();
+          }
+        }
         break;
 
       case CONFIG.buttonMap.DPAD_UP:
@@ -379,30 +437,31 @@
     }
   }
 
+  // Interval polling survives hidden/occluded webviews where rAF callbacks are suspended.
+  const POLL_INTERVAL = 33;
+
+  function startPolling() {
+    if (state.pollTimer) return;
+    state.pollTimer = setInterval(pollGamepad, POLL_INTERVAL);
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+
   function pollGamepad() {
-    if (!state.gamepadConnected) {
-      state.animationFrameId = null;
-      return;
-    }
+    if (!state.gamepadConnected) return;
 
-    // Check if there's an active LuaTools overlay
-    const hasActiveOverlay = document.querySelector(OVERLAY_SELECTOR_STRING);
+    const hasActiveOverlay = activeOverlay();
 
-    // If no overlay is active, skip input processing but keep polling
-    if (!hasActiveOverlay) {
-      state.animationFrameId = requestAnimationFrame(pollGamepad);
-      return;
-    }
-
-    const gamepads = navigator.getGamepads();
+    const gamepads =
+      typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
     const gamepad = gamepads[state.gamepadIndex];
 
-    if (!gamepad) {
-      state.animationFrameId = requestAnimationFrame(pollGamepad);
-      return;
-    }
+    if (!gamepad) return;
 
-    // Buttons
+    // Buttons are polled even with no overlay open so START can open the menu.
     gamepad.buttons.forEach(function (button, index) {
       const wasPressed = state.buttonStates[index] || false;
       const isPressed = button.pressed;
@@ -414,9 +473,15 @@
       state.buttonStates[index] = isPressed;
     });
 
-    // Left stick
-    const axisX = gamepad.axes[CONFIG.axesMap.LEFT_STICK_X] || 0;
-    const axisY = gamepad.axes[CONFIG.axesMap.LEFT_STICK_Y] || 0;
+    if (!hasActiveOverlay) return;
+
+    // Both sticks navigate; whichever stick is pushed further wins on each axis.
+    const leftX = gamepad.axes[CONFIG.axesMap.LEFT_STICK_X] || 0;
+    const leftY = gamepad.axes[CONFIG.axesMap.LEFT_STICK_Y] || 0;
+    const rightX = gamepad.axes[CONFIG.axesMap.RIGHT_STICK_X] || 0;
+    const rightY = gamepad.axes[CONFIG.axesMap.RIGHT_STICK_Y] || 0;
+    const axisX = Math.abs(leftX) >= Math.abs(rightX) ? leftX : rightX;
+    const axisY = Math.abs(leftY) >= Math.abs(rightY) ? leftY : rightY;
 
     const x = Math.abs(axisX) > CONFIG.deadzone ? axisX : 0;
     const y = Math.abs(axisY) > CONFIG.deadzone ? axisY : 0;
@@ -437,8 +502,6 @@
 
     state.lastAxisValues.x = x;
     state.lastAxisValues.y = y;
-
-    state.animationFrameId = requestAnimationFrame(pollGamepad);
   }
 
   // Disabled: MutationObserver was causing unwanted auto-scanning
@@ -456,9 +519,19 @@
 
   // Block Steam's gamepad navigation when overlay is active
   function blockSteamNavigation(event) {
-    const hasActiveOverlay = document.querySelector(OVERLAY_SELECTOR_STRING);
+    const hasActiveOverlay = activeOverlay();
 
     if (hasActiveOverlay && state.gamepadConnected) {
+      const target = event.target;
+      const isEditable =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (isEditable && event.key !== "Escape") {
+        return;
+      }
       // Block arrow keys, Enter, Escape, Backspace and other navigation keys
       // Note: Steam may translate gamepad B button to Escape or Backspace
       const navKeys = [
@@ -484,7 +557,7 @@
 
   // Block clicks on Steam UI when overlay is active
   function blockSteamClicks(event) {
-    const hasActiveOverlay = document.querySelector(OVERLAY_SELECTOR_STRING);
+    const hasActiveOverlay = activeOverlay();
 
     if (hasActiveOverlay && state.gamepadConnected) {
       // Only allow clicks inside the overlay
@@ -504,7 +577,7 @@
 
   // Block browser history navigation when overlay is active
   function blockHistoryNavigation(event) {
-    const hasActiveOverlay = document.querySelector(OVERLAY_SELECTOR_STRING);
+    const hasActiveOverlay = activeOverlay();
     if (hasActiveOverlay && state.gamepadConnected) {
       console.log("[Gamepad] Blocked history navigation (popstate)");
       event.preventDefault();
@@ -538,7 +611,8 @@
     // Block browser history navigation (back button)
     window.addEventListener("popstate", blockHistoryNavigation, true);
 
-    const gamepads = navigator.getGamepads();
+    const gamepads =
+      typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
     for (let i = 0; i < gamepads.length; i++) {
       if (gamepads[i]) {
         onGamepadConnected({
@@ -625,6 +699,62 @@
   }
 
   let cachedSteamAvatarUrl = "";
+  let steamAvatarPromise = null;
+  let steamAvatarChecked = false;
+  let cachedIconDataUrl = "";
+  let iconDataUrlPromise = null;
+  let iconDataUrlChecked = false;
+
+  function appendToStyleRoot(el) {
+    const root = document.head || document.documentElement;
+    if (root && el) root.appendChild(el);
+  }
+
+  function isValidIconDataUrl(value) {
+    if (typeof value !== "string") return false;
+    const trimmed = value.trim();
+    const match = /^data:image\/[a-z0-9.+-]+;base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+      trimmed,
+    );
+    return !!(match && match[1].replace(/\s+/g, "").length > 0);
+  }
+
+  function fetchIconDataUrl() {
+    if (isValidIconDataUrl(cachedIconDataUrl)) {
+      return Promise.resolve(cachedIconDataUrl);
+    }
+    if (iconDataUrlChecked) return Promise.resolve("");
+    if (iconDataUrlPromise) return iconDataUrlPromise;
+    if (
+      typeof Millennium === "undefined" ||
+      typeof Millennium.callServerMethod !== "function"
+    ) {
+      return Promise.resolve("");
+    }
+    iconDataUrlPromise = Promise.resolve()
+      .then(function () {
+        return Millennium.callServerMethod(INTERNAL_PLUGIN_ID, "GetIconDataUrl", {
+          contentScriptQuery: "",
+        });
+      })
+      .then(function (res) {
+        const payload = typeof res === "string" ? JSON.parse(res) : res;
+        iconDataUrlChecked = true;
+        const dataUrl =
+          payload && payload.success && isValidIconDataUrl(payload.dataUrl)
+            ? payload.dataUrl.trim()
+            : "";
+        if (dataUrl) cachedIconDataUrl = dataUrl;
+        return dataUrl;
+      })
+      .catch(function () {
+        return "";
+      })
+      .finally(function () {
+        iconDataUrlPromise = null;
+      });
+    return iconDataUrlPromise;
+  }
 
   function isAllowedSteamAvatarUrl(source) {
     return (
@@ -655,32 +785,47 @@
     return "";
   }
 
-  async function fetchSteamAvatarUrl() {
+  function fetchSteamAvatarUrl() {
     const existing = getSteamAvatarUrl();
-    if (existing) return existing;
-    try {
-      const accountId = Number(window.g_AccountID);
-      if (!Number.isInteger(accountId) || accountId <= 0) return "";
-      const response = await fetch(
-        `https://steamcommunity.com/miniprofile/${accountId}/json`,
-        { credentials: "include" },
-      );
-      if (!response.ok) return "";
-      const profile = await response.json();
-      const source = profile && profile.avatar_url;
-      if (!isAllowedSteamAvatarUrl(source)) return "";
-      cachedSteamAvatarUrl = source;
-      return source;
-    } catch (_) {
-      return "";
-    }
+    if (existing) return Promise.resolve(existing);
+    if (steamAvatarChecked) return Promise.resolve("");
+    if (steamAvatarPromise) return steamAvatarPromise;
+    steamAvatarPromise = Promise.resolve()
+      .then(async function () {
+        try {
+          const accountId = Number(window.g_AccountID);
+          if (!Number.isInteger(accountId) || accountId <= 0) {
+            steamAvatarChecked = true;
+            return "";
+          }
+          const response = await fetch(
+            `https://steamcommunity.com/miniprofile/${accountId}/json`,
+            { credentials: "include" },
+          );
+          steamAvatarChecked = true;
+          if (!response.ok) return "";
+          const profile = await response.json();
+          const source = profile && profile.avatar_url;
+          if (!isAllowedSteamAvatarUrl(source)) return "";
+          cachedSteamAvatarUrl = source;
+          return source;
+        } catch (_) {
+          steamAvatarChecked = true;
+          return "";
+        }
+      })
+      .finally(function () {
+        steamAvatarPromise = null;
+      });
+    return steamAvatarPromise;
   }
 
-  function applySteamAvatar(image, fallbackUrl) {
+  function applySteamAvatar(image) {
     if (!image) return;
     image.alt = getDisplayBrand();
     image.style.objectFit = "cover";
     image.style.borderRadius = "50%";
+    if (image.dataset.steamAvatar === "1" && image.src) return;
     const update = async function () {
       const avatarUrl = getSteamAvatarUrl();
       if (avatarUrl) {
@@ -688,16 +833,42 @@
         image.dataset.steamAvatar = "1";
         return true;
       }
-      if (!image.src && fallbackUrl) image.src = fallbackUrl;
+      if (!image.src) {
+        const iconUrl = await fetchIconDataUrl();
+        if (iconUrl && image.isConnected && image.dataset.steamAvatar !== "1") {
+          image.src = iconUrl;
+        }
+      }
       const fetchedAvatarUrl = await fetchSteamAvatarUrl();
       if (fetchedAvatarUrl && image.isConnected) {
         image.src = fetchedAvatarUrl;
         image.dataset.steamAvatar = "1";
         return true;
       }
-      return false;
+      if (!image.src && typeof image.onerror === "function") {
+        try {
+          image.onerror();
+        } catch (_) {}
+      }
+      return !!image.src;
     };
     void update();
+  }
+
+  // App ID of the current store or community app page (supports /gamepad/app/<id>).
+  function getStoreAppId() {
+    try {
+      const m =
+        window.location.href.match(
+          /https:\/\/store\.steampowered\.com\/(?:gamepad\/)?app\/(\d+)/,
+        ) ||
+        window.location.href.match(
+          /https:\/\/steamcommunity\.com\/app\/(\d+)/,
+        );
+      return m ? parseInt(m[1], 10) : NaN;
+    } catch (_) {
+      return NaN;
+    }
   }
 
   // Big Picture Mode Detector - Multi-method system for maximum reliability
@@ -732,6 +903,9 @@
     // Touch class (weight: 1 point - additional indicator)
     if (hasTouchClass) bigPictureScore += 1;
 
+    // Big Picture and Deck store pages live under /gamepad/, sometimes without BasicUI.
+    if (/\/gamepad(\/|$)/.test(window.location.pathname)) bigPictureScore += 3;
+
     // Positive score = Big Picture, negative/zero = Normal
     const isBigPicture = bigPictureScore > 0;
 
@@ -748,9 +922,10 @@
         typeof Millennium !== "undefined" &&
         typeof Millennium.callServerMethod === "function"
       ) {
-        Millennium.callServerMethod("luatools", "Logger.log", {
+        const p = Millennium.callServerMethod("luatools", "Logger.log", {
           message: String(message),
         });
+        if (p && typeof p.catch === "function") p.catch(function () {});
       }
     } catch (err) {
       if (typeof console !== "undefined" && console.warn) {
@@ -773,7 +948,15 @@
   const runState = {
     inProgress: false,
     appid: null,
+    pollTimer: null,
   };
+
+  function stopAddPolling() {
+    if (runState.pollTimer) {
+      clearInterval(runState.pollTimer);
+      runState.pollTimer = null;
+    }
+  }
 
   // Games Database - backend handles caching
   function fetchGamesDatabase() {
@@ -1305,6 +1488,21 @@
                 height: 16px;
                 width: 16px;
             }
+            /* Fixed corner fallback when no store header row exists (Big Picture / early home). */
+            button.luatools-header-button--fixed {
+                position: fixed;
+                top: 10px;
+                right: 110px;
+                z-index: 9999;
+                margin-left: 0;
+            }
+            button.luatools-downgrade-library-button--fixed {
+                position: fixed;
+                top: 10px;
+                right: 154px;
+                z-index: 9999;
+                margin-left: 0;
+            }
         `;
   }
 
@@ -1325,7 +1523,7 @@
       el.rel = "stylesheet";
       el.href = href;
       el.setAttribute("data-theme", themeKey);
-      document.head.appendChild(el);
+      appendToStyleRoot(el);
     } catch (err) {
       backendLog("LuaTools: Theme CSS injection failed: " + err);
     }
@@ -1379,7 +1577,7 @@
         const style = document.createElement("style");
         style.id = "luatools-styles";
         style.textContent = styles;
-        document.head.appendChild(style);
+        appendToStyleRoot(style);
       } catch (err) {
         backendLog("LuaTools: Styles injection failed: " + err);
       }
@@ -1398,7 +1596,7 @@
         "sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA==";
       link.crossOrigin = "anonymous";
       link.referrerPolicy = "no-referrer";
-      document.head.appendChild(link);
+      appendToStyleRoot(link);
     } catch (err) {
       backendLog("LuaTools: Font Awesome injection failed: " + err);
     }
@@ -1493,6 +1691,10 @@
       "display:flex;justify-content:flex-end;gap:12px;margin-top:24px;";
 
     const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "Focusable";
+    cancelBtn.tabIndex = 0;
+    cancelBtn.setAttribute("data-lt-close", "1");
     cancelBtn.textContent = lt("Cancel");
     cancelBtn.style.cssText = `padding:8px 16px;background:transparent;border:1px solid ${colors.borderRgba};border-radius:8px;color:${colors.text};font-size:14px;font-weight:500;cursor:pointer;transition:all 0.2s ease;`;
     cancelBtn.onmouseover = () =>
@@ -1501,6 +1703,9 @@
     cancelBtn.onclick = () => overlay.remove();
 
     const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "Focusable";
+    saveBtn.tabIndex = 0;
     saveBtn.textContent = lt("Save API");
     saveBtn.style.cssText = `padding:8px 24px;background:${colors.accent};border:none;border-radius:8px;color:#fff;font-size:14px;font-weight:600;cursor:pointer;transition:transform 0.1s, filter 0.2s;`;
     saveBtn.onmouseover = () => (saveBtn.style.filter = "brightness(1.1)");
@@ -1561,29 +1766,36 @@
         url: url,
         api_key: needsKey ? apiKey : "",
         contentScriptQuery: "",
-      }).then(function (res) {
-        try {
-          const payload = typeof res === "string" ? JSON.parse(res) : res;
-          if (payload && payload.success) {
-            overlay.remove();
-            if (typeof onSuccess === "function") {
-              onSuccess();
+      })
+        .then(function (res) {
+          try {
+            const payload = typeof res === "string" ? JSON.parse(res) : res;
+            if (payload && payload.success) {
+              overlay.remove();
+              if (typeof onSuccess === "function") {
+                onSuccess();
+              } else {
+                ShowLuaToolsAlert("Success", lt("Custom API added successfully!"));
+              }
             } else {
-              ShowLuaToolsAlert("Success", lt("Custom API added successfully!"));
+              saveBtn.textContent = lt("Save API");
+              saveBtn.disabled = false;
+              saveBtn.style.opacity = "1";
+              ShowLuaToolsAlert("Error", (payload && payload.error) || "Failed to save API.");
             }
-          } else {
+          } catch (e) {
             saveBtn.textContent = lt("Save API");
             saveBtn.disabled = false;
             saveBtn.style.opacity = "1";
-            ShowLuaToolsAlert("Error", payload.error || "Failed to save API.");
+            ShowLuaToolsAlert("Error", e.toString());
           }
-        } catch (e) {
+        })
+        .catch(function (e) {
           saveBtn.textContent = lt("Save API");
           saveBtn.disabled = false;
           saveBtn.style.opacity = "1";
-          ShowLuaToolsAlert("Error", e.toString());
-        }
-      });
+          ShowLuaToolsAlert("Error", String((e && e.message) || e || "Failed to save API."));
+        });
     };
 
     btnRow.appendChild(cancelBtn);
@@ -1595,6 +1807,12 @@
     modal.appendChild(btnRow);
     overlay.appendChild(modal);
     document.body.appendChild(overlay);
+
+    setTimeout(function () {
+      if (window.GamepadNav) {
+        window.GamepadNav.scanElements();
+      }
+    }, 150);
   }
 
   function showSettingsPopup() {
@@ -1635,11 +1853,14 @@
         title.style.cssText = `display:flex;align-items:center;gap:10px;font-size:22px;color:${colors.text};font-weight:600;`;
         const titleIcon = document.createElement("img");
         titleIcon.style.cssText =
-          "width:24px;height:24px;border-radius:50%;object-fit:cover;";
-        applySteamAvatar(titleIcon, "LuaTools/luatools-icon.png");
+          "width:24px;height:24px;border-radius:50%;object-fit:cover;display:none;";
+        titleIcon.onload = function () {
+          this.style.display = "";
+        };
         titleIcon.onerror = function () {
           this.style.display = "none";
         };
+        applySteamAvatar(titleIcon);
         const titleText = document.createElement("span");
         titleText.textContent = t("menu.title", "LuaTools · Menu");
         title.appendChild(titleIcon);
@@ -1652,6 +1873,8 @@
           const btn = document.createElement("a");
           btn.id = id;
           btn.href = "#";
+          btn.className = "Focusable";
+          btn.tabIndex = 0;
           const btnColors = getThemeColors();
           btn.style.cssText = `display:flex;align-items:center;justify-content:center;width:40px;height:40px;background:rgba(${btnColors.rgbString},0.1);border:1px solid ${btnColors.borderRgba};border-radius:10px;color:${btnColors.accent};font-size:18px;text-decoration:none;transition:all 0.3s ease;cursor:pointer;`;
           btn.innerHTML = '<i class="fa-solid ' + iconClass + '"></i>';
@@ -1698,6 +1921,8 @@
           const btn = document.createElement("a");
           btn.id = id;
           btn.href = "#";
+          btn.className = "Focusable";
+          btn.tabIndex = 0;
           const btnColors = getThemeColors();
           btn.style.cssText = `display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;flex:1;background:rgba(${btnColors.rgbString},0.06);border:1px solid ${btnColors.borderRgba};border-radius:12px;color:${btnColors.text};font-size:11px;font-weight:500;text-decoration:none;transition:all 0.2s ease;cursor:pointer;text-align:center;padding:14px 6px;min-width:0;`;
           const iconHtml = iconClass
@@ -1741,6 +1966,7 @@
           "settings.close",
           "Close",
         );
+        closeBtn.setAttribute("data-lt-close", "1");
 
         // Check if we are on a game page
         const isGamePage = window.location.href.includes("/app/");
@@ -1748,6 +1974,8 @@
         const removeBtn = document.createElement("a");
         removeBtn.id = "lt-settings-remove-lua";
         removeBtn.href = "#";
+        removeBtn.className = "Focusable";
+        removeBtn.tabIndex = 0;
         const removeBtnColors = getThemeColors();
         removeBtn.style.cssText = `display:none;align-items:center;justify-content:center;gap:8px;padding:10px 16px;background:rgba(${removeBtnColors.rgbString},0.06);border:1px solid ${removeBtnColors.borderRgba};border-radius:10px;color:${removeBtnColors.textSecondary};font-size:13px;font-weight:500;text-decoration:none;transition:all 0.2s ease;cursor:pointer;text-align:center;`;
         removeBtn.innerHTML =
@@ -1812,15 +2040,9 @@
           fixesMenuBtn.addEventListener("click", function (e) {
             e.preventDefault();
             try {
-              const match =
-                window.location.href.match(
-                  /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
-                ) ||
-                window.location.href.match(
-                  /https:\/\/steamcommunity\.com\/app\/(\d+)/,
-                );
-              const appid = match
-                ? parseInt(match[1], 10)
+              const parsedId = getStoreAppId();
+              const appid = !isNaN(parsedId)
+                ? parsedId
                 : window.__LuaToolsCurrentAppId || NaN;
               if (isNaN(appid)) {
                 try {
@@ -1883,15 +2105,9 @@
         }
 
         try {
-          const match =
-            window.location.href.match(
-              /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
-            ) ||
-            window.location.href.match(
-              /https:\/\/steamcommunity\.com\/app\/(\d+)/,
-            );
-          const appid = match
-            ? parseInt(match[1], 10)
+          const parsedId = getStoreAppId();
+          const appid = !isNaN(parsedId)
+            ? parsedId
             : window.__LuaToolsCurrentAppId || NaN;
           if (
             !isNaN(appid) &&
@@ -1901,84 +2117,87 @@
             Millennium.callServerMethod("luatools", "HasLuaToolsForApp", {
               appid,
               contentScriptQuery: "",
-            }).then(function (res) {
-              try {
-                const payload = typeof res === "string" ? JSON.parse(res) : res;
-                const exists = !!(
-                  payload &&
-                  payload.success &&
-                  payload.exists === true
-                );
-                if (exists) {
-                  const doDelete = function () {
-                    try {
-                      Millennium.callServerMethod(
-                        "luatools",
-                        "DeleteLuaToolsForApp",
-                        {
-                          appid,
-                          contentScriptQuery: "",
-                        },
-                      )
-                        .then(function () {
-                          try {
-                            window.__LuaToolsButtonInserted = false;
-                            window.__LuaToolsPresenceCheckInFlight = false;
-                            window.__LuaToolsPresenceCheckAppId = undefined;
-                            addLuaToolsButton();
-                            const successText = t(
-                              "menu.remove.success",
-                              "LuaTools removed for this app.",
+            })
+              .then(function (res) {
+                try {
+                  const payload = typeof res === "string" ? JSON.parse(res) : res;
+                  const exists = !!(
+                    payload &&
+                    payload.success &&
+                    payload.exists === true
+                  );
+                  if (exists) {
+                    const doDelete = function () {
+                      try {
+                        Millennium.callServerMethod(
+                          "luatools",
+                          "DeleteLuaToolsForApp",
+                          {
+                            appid,
+                            contentScriptQuery: "",
+                          },
+                        )
+                          .then(function () {
+                            try {
+                              window.__LuaToolsButtonInserted = false;
+                              window.__LuaToolsGameAdded = false;
+                              window.__LuaToolsPresenceCheckInFlight = false;
+                              window.__LuaToolsPresenceCheckAppId = undefined;
+                              addLuaToolsButton(true);
+                              const successText = t(
+                                "menu.remove.success",
+                                "LuaTools removed for this app.",
+                              );
+                              ShowLuaToolsAlert("LuaTools", successText);
+                            } catch (err) {
+                              backendLog(
+                                "LuaTools: post-delete cleanup failed: " + err,
+                              );
+                            }
+                          })
+                          .catch(function (err) {
+                            const failureText = t(
+                              "menu.remove.failure",
+                              "Failed to remove LuaTools.",
                             );
-                            ShowLuaToolsAlert("LuaTools", successText);
-                          } catch (err) {
-                            backendLog(
-                              "LuaTools: post-delete cleanup failed: " + err,
-                            );
-                          }
-                        })
-                        .catch(function (err) {
-                          const failureText = t(
-                            "menu.remove.failure",
-                            "Failed to remove LuaTools.",
-                          );
-                          const errMsg =
-                            err && err.message ? err.message : failureText;
-                          ShowLuaToolsAlert("LuaTools", errMsg);
-                        });
-                    } catch (err) {
-                      backendLog("LuaTools: doDelete failed: " + err);
-                    }
-                  };
+                            const errMsg =
+                              err && err.message ? err.message : failureText;
+                            ShowLuaToolsAlert("LuaTools", errMsg);
+                          });
+                      } catch (err) {
+                        backendLog("LuaTools: doDelete failed: " + err);
+                      }
+                    };
 
-                  removeBtn.style.display = "flex";
-                  removeBtn.onclick = function (e) {
-                    e.preventDefault();
-                    try {
-                      overlay.remove();
-                    } catch (_) {}
-                    const confirmMessage = t(
-                      "menu.remove.confirm",
-                      "Remove via LuaTools for this game?",
-                    );
-                    showLuaToolsConfirm(
-                      "LuaTools",
-                      confirmMessage,
-                      function () {
-                        doDelete();
-                      },
-                      function () {
-                        try {
-                          showSettingsPopup();
-                        } catch (_) {}
-                      },
-                    );
-                  };
-                } else {
-                  removeBtn.style.display = "none";
-                }
-              } catch (_) {}
-            });
+                    removeBtn.style.display = "flex";
+                    removeBtn.onclick = function (e) {
+                      e.preventDefault();
+                      try {
+                        overlay.remove();
+                      } catch (_) {}
+                      const confirmMessage = t(
+                        "menu.remove.confirm",
+                        "Remove via LuaTools for this game?",
+                      );
+                      showLuaToolsConfirm(
+                        "LuaTools",
+                        confirmMessage,
+                        function () {
+                          doDelete();
+                        },
+                        function () {
+                          try {
+                            showSettingsPopup();
+                          } catch (_) {}
+                        },
+                      );
+                    };
+                  } else {
+                    removeBtn.style.display = "none";
+                  }
+                } catch (_) {}
+              })
+              .catch(function () {});
           }
         } catch (_) {}
       });
@@ -2264,7 +2483,8 @@
     btnRow.style.cssText =
       "margin-top:20px;display:flex;gap:8px;justify-content:center;";
     const cancelBtn = document.createElement("a");
-    cancelBtn.className = "luatools-btn luatools-cancel-btn";
+    cancelBtn.className = "luatools-btn luatools-cancel-btn Focusable";
+    cancelBtn.tabIndex = 0;
     cancelBtn.style.cssText =
       "display:none;align-items:center;justify-content:center;text-align:center;";
     cancelBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
@@ -2274,7 +2494,9 @@
       cancelOperation();
     };
     const hideBtn = document.createElement("a");
-    hideBtn.className = "luatools-btn luatools-hide-btn";
+    hideBtn.className = "luatools-btn luatools-hide-btn Focusable";
+    hideBtn.tabIndex = 0;
+    hideBtn.setAttribute("data-lt-close", "1");
     hideBtn.style.cssText =
       "display:flex;align-items:center;justify-content:center;text-align:center;";
     hideBtn.innerHTML = `<span>${lt("Hide")}</span>`;
@@ -2303,31 +2525,30 @@
     }, 150);
 
     function cleanup() {
+      stopAddPolling();
+      runState.inProgress = false;
+      runState.appid = null;
       overlay.remove();
     }
 
     function cancelOperation() {
+      stopAddPolling();
       // Call backend to cancel the operation
       try {
-        const match =
-          window.location.href.match(
-            /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
-          ) ||
-          window.location.href.match(
-            /https:\/\/steamcommunity\.com\/app\/(\d+)/,
-          );
-        const appid = match
-          ? parseInt(match[1], 10)
+        const parsedId = getStoreAppId();
+        const appid = !isNaN(parsedId)
+          ? parsedId
           : window.__LuaToolsCurrentAppId || NaN;
         if (
           !isNaN(appid) &&
           typeof Millennium !== "undefined" &&
           typeof Millennium.callServerMethod === "function"
         ) {
-          Millennium.callServerMethod("luatools", "CancelAddViaLuaTools", {
+          const p = Millennium.callServerMethod("luatools", "CancelAddViaLuaTools", {
             appid,
             contentScriptQuery: "",
           });
+          if (p && typeof p.catch === "function") p.catch(function () {});
         }
       } catch (_) {}
       // Update UI to show cancelled
@@ -2400,6 +2621,8 @@
       const btn = document.createElement("a");
       btn.id = id;
       btn.href = "#";
+      btn.className = "Focusable";
+      btn.tabIndex = 0;
       const btnColors = getThemeColors();
       btn.style.cssText = `display:flex;align-items:center;justify-content:center;width:40px;height:40px;background:rgba(${btnColors.rgbString},0.1);border:1px solid ${btnColors.borderRgba};border-radius:10px;color:${btnColors.accent};font-size:18px;text-decoration:none;transition:all 0.3s ease;cursor:pointer;`;
       btn.innerHTML = '<i class="fa-solid ' + iconClass + '"></i>';
@@ -2432,6 +2655,7 @@
       "settings.close",
       "Close",
     );
+    closeIconBtn.setAttribute("data-lt-close", "1");
 
     const body = document.createElement("div");
     const bodyColors = getThemeColors();
@@ -2504,6 +2728,8 @@
     function createFixButton(label, text, icon, isSuccess, onClick) {
       const btn = document.createElement("a");
       btn.href = "#";
+      btn.className = "Focusable";
+      btn.tabIndex = 0;
       const btnColors = getThemeColors();
       btn.style.cssText = `display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;flex:1 1 calc(50% - 10px);min-width:140px;box-sizing:border-box;padding:14px 6px;background:rgba(${btnColors.rgbString},0.06);border:1px solid ${btnColors.borderRgba};border-radius:12px;color:${btnColors.text};text-decoration:none;transition:all 0.2s ease;cursor:pointer;text-align:center;`;
 
@@ -2588,7 +2814,7 @@
     }
 
     // left thing in fixes modal
-    const genericStatus = data.genericFix.status;
+    const genericStatus = data && data.genericFix ? data.genericFix.status : 0;
     const genericSection = createFixButton(
       lt("Generic Fix"),
       genericStatus === 200 ? lt("Apply") : lt("No generic fix"),
@@ -2616,7 +2842,7 @@
       genericSection.style.cursor = "not-allowed";
     }
 
-    const onlineStatus = data.onlineFix.status;
+    const onlineStatus = data && data.onlineFix ? data.onlineFix.status : 0;
     const onlineSection = createFixButton(
       lt("Online Fix"),
       onlineStatus === 200 ? lt("Apply") : lt("No online-fix"),
@@ -2626,7 +2852,7 @@
         e.preventDefault();
         if (onlineStatus === 200 && isGameInstalled) {
           const onlineUrl =
-            data.onlineFix.url ||
+            (data.onlineFix && data.onlineFix.url) ||
             "https://files.luatools.work/OnlineFix1/" + data.appid + ".zip";
           applyFix(
             data.appid,
@@ -2732,17 +2958,19 @@
     const rightButtons = document.createElement("div");
     rightButtons.style.cssText = "display:flex;gap:8px;";
     const gameFolderBtn = document.createElement("a");
-    gameFolderBtn.className = "luatools-btn";
+    gameFolderBtn.className = "luatools-btn Focusable";
+    gameFolderBtn.tabIndex = 0;
     gameFolderBtn.innerHTML = `<span><i class="fa-solid fa-folder" style="margin-right: 8px;"></i>${lt("Game folder")}</span>`;
     gameFolderBtn.href = "#";
     gameFolderBtn.onclick = function (e) {
       e.preventDefault();
       if (window.__LuaToolsGameInstallPath) {
         try {
-          Millennium.callServerMethod("luatools", "OpenGameFolder", {
+          const p = Millennium.callServerMethod("luatools", "OpenGameFolder", {
             path: window.__LuaToolsGameInstallPath,
             contentScriptQuery: "",
           });
+          if (p && typeof p.catch === "function") p.catch(function () {});
         } catch (err) {
           backendLog("LuaTools: Failed to open game folder: " + err);
         }
@@ -2751,7 +2979,8 @@
     rightButtons.appendChild(gameFolderBtn);
 
     const backBtn = document.createElement("a");
-    backBtn.className = "luatools-btn";
+    backBtn.className = "luatools-btn Focusable";
+    backBtn.tabIndex = 0;
     backBtn.innerHTML = '<span><i class="fa-solid fa-arrow-left"></i></span>';
     backBtn.href = "#";
     backBtn.onclick = function (e) {
@@ -3011,7 +3240,9 @@
 
     const hideBtn = document.createElement("a");
     hideBtn.href = "#";
-    hideBtn.className = "luatools-btn";
+    hideBtn.className = "luatools-btn Focusable";
+    hideBtn.tabIndex = 0;
+    hideBtn.setAttribute("data-lt-close", "1");
     hideBtn.style.flex = "1";
     hideBtn.innerHTML = `<span>${lt("Hide")}</span>`;
     hideBtn.onclick = function (e) {
@@ -3022,7 +3253,8 @@
 
     const cancelBtn = document.createElement("a");
     cancelBtn.href = "#";
-    cancelBtn.className = "luatools-btn primary";
+    cancelBtn.className = "luatools-btn primary Focusable";
+    cancelBtn.tabIndex = 0;
     cancelBtn.style.flex = "1";
     cancelBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
     cancelBtn.onclick = function (e) {
@@ -3096,7 +3328,9 @@
       "margin-top:16px;display:flex;justify-content:flex-end;";
     const closeBtn = document.createElement("a");
     closeBtn.href = "#";
-    closeBtn.className = "luatools-btn primary";
+    closeBtn.className = "luatools-btn primary Focusable";
+    closeBtn.tabIndex = 0;
+    closeBtn.setAttribute("data-lt-close", "1");
     closeBtn.style.minWidth = "140px";
     closeBtn.innerHTML = `<span>${lt("Close")}</span>`;
     closeBtn.onclick = function (e) {
@@ -3104,10 +3338,16 @@
       overlayEl.remove();
     };
     btnRow.appendChild(closeBtn);
+    if (window.GamepadNav) {
+      setTimeout(function () {
+        if (window.GamepadNav) window.GamepadNav.scanElements();
+      }, 50);
+    }
   }
 
   // Poll fix download and extraction progress
   function pollFixProgress(appid, fixType) {
+    let errorCount = 0;
     const poll = function () {
       try {
         const overlayEl = document.querySelector(".luatools-overlay");
@@ -3116,65 +3356,95 @@
         Millennium.callServerMethod("luatools", "GetApplyFixStatus", {
           appid: appid,
           contentScriptQuery: "",
-        }).then(function (res) {
-          try {
-            const payload = typeof res === "string" ? JSON.parse(res) : res;
-            if (payload && payload.success && payload.state) {
-              const state = payload.state;
-              const msgEl = document.getElementById("lt-fix-progress-msg");
+        })
+          .then(function (res) {
+            try {
+              const payload = typeof res === "string" ? JSON.parse(res) : res;
+              if (payload && payload.success && payload.state) {
+                errorCount = 0;
+                const state = payload.state;
+                const msgEl = document.getElementById("lt-fix-progress-msg");
 
-              if (state.status === "downloading") {
-                const pct =
-                  state.totalBytes > 0
-                    ? Math.floor((state.bytesRead / state.totalBytes) * 100)
-                    : 0;
-                if (msgEl) {
-                  msgEl.textContent = lt("Downloading: {percent}%").replace(
-                    "{percent}",
-                    pct,
-                  );
-                  msgEl.dataset.last = msgEl.textContent;
+                if (state.status === "downloading") {
+                  const pct =
+                    state.totalBytes > 0
+                      ? Math.floor((state.bytesRead / state.totalBytes) * 100)
+                      : 0;
+                  if (msgEl) {
+                    msgEl.textContent = lt("Downloading: {percent}%").replace(
+                      "{percent}",
+                      pct,
+                    );
+                    msgEl.dataset.last = msgEl.textContent;
+                  }
+                  setTimeout(poll, 500);
+                } else if (state.status === "extracting") {
+                  if (msgEl) {
+                    msgEl.textContent = lt("Extracting to game folder...");
+                    msgEl.dataset.last = msgEl.textContent;
+                  }
+                  setTimeout(poll, 500);
+                } else if (state.status === "cancelled") {
+                  if (msgEl)
+                    msgEl.textContent = lt("Cancelled: {reason}").replace(
+                      "{reason}",
+                      state.error || lt("Cancelled by user"),
+                    );
+                  replaceFixButtonsWithClose(overlayEl);
+                  return;
+                } else if (state.status === "done") {
+                  if (msgEl)
+                    msgEl.textContent = lt("{fix} applied successfully!").replace(
+                      "{fix}",
+                      fixType,
+                    );
+                  replaceFixButtonsWithClose(overlayEl);
+                  return; // Stop polling
+                } else if (state.status === "failed") {
+                  if (msgEl)
+                    msgEl.textContent = lt("Failed: {error}").replace(
+                      "{error}",
+                      state.error || lt("Unknown error"),
+                    );
+                  replaceFixButtonsWithClose(overlayEl);
+                  return; // Stop polling
+                } else {
+                  // Continue polling for unknown states
+                  setTimeout(poll, 500);
                 }
-                setTimeout(poll, 500);
-              } else if (state.status === "extracting") {
-                if (msgEl) {
-                  msgEl.textContent = lt("Extracting to game folder...");
-                  msgEl.dataset.last = msgEl.textContent;
-                }
-                setTimeout(poll, 500);
-              } else if (state.status === "cancelled") {
-                if (msgEl)
-                  msgEl.textContent = lt("Cancelled: {reason}").replace(
-                    "{reason}",
-                    state.error || lt("Cancelled by user"),
-                  );
-                replaceFixButtonsWithClose(overlayEl);
-                return;
-              } else if (state.status === "done") {
-                if (msgEl)
-                  msgEl.textContent = lt("{fix} applied successfully!").replace(
-                    "{fix}",
-                    fixType,
-                  );
-                replaceFixButtonsWithClose(overlayEl);
-                return; // Stop polling
-              } else if (state.status === "failed") {
-                if (msgEl)
-                  msgEl.textContent = lt("Failed: {error}").replace(
-                    "{error}",
-                    state.error || lt("Unknown error"),
-                  );
-                replaceFixButtonsWithClose(overlayEl);
-                return; // Stop polling
               } else {
-                // Continue polling for unknown states
+                errorCount++;
+                if (errorCount < 10 && document.querySelector(".luatools-overlay")) {
+                  setTimeout(poll, 500);
+                } else {
+                  const msgEl = document.getElementById("lt-fix-progress-msg");
+                  if (msgEl)
+                    msgEl.textContent = lt("Failed: {error}").replace(
+                      "{error}",
+                      (payload && payload.error) || lt("Unknown error"),
+                    );
+                  replaceFixButtonsWithClose(overlayEl);
+                }
+              }
+            } catch (err) {
+              backendLog("LuaTools: GetApplyFixStatus error: " + err);
+              errorCount++;
+              if (errorCount < 10 && document.querySelector(".luatools-overlay")) {
                 setTimeout(poll, 500);
+              } else {
+                replaceFixButtonsWithClose(overlayEl);
               }
             }
-          } catch (err) {
-            backendLog("LuaTools: GetApplyFixStatus error: " + err);
-          }
-        });
+          })
+          .catch(function (err) {
+            backendLog("LuaTools: GetApplyFixStatus reject: " + err);
+            errorCount++;
+            if (errorCount < 10 && document.querySelector(".luatools-overlay")) {
+              setTimeout(poll, 500);
+            } else {
+              replaceFixButtonsWithClose(overlayEl);
+            }
+          });
       } catch (err) {
         backendLog("LuaTools: pollFixProgress error: " + err);
       }
@@ -3219,7 +3489,9 @@
       "margin-top:16px;display:flex;justify-content:center;";
     const hideBtn = document.createElement("a");
     hideBtn.href = "#";
-    hideBtn.className = "luatools-btn";
+    hideBtn.className = "luatools-btn Focusable";
+    hideBtn.tabIndex = 0;
+    hideBtn.setAttribute("data-lt-close", "1");
     hideBtn.style.minWidth = "140px";
     hideBtn.innerHTML = `<span>${lt("Hide")}</span>`;
     hideBtn.onclick = function (e) {
@@ -3247,6 +3519,35 @@
 
   // Poll un-fix progress
   function pollUnfixProgress(appid) {
+    let errorCount = 0;
+    const showUnfixCloseBtn = function (overlayEl) {
+      try {
+        const btnRow = overlayEl.querySelector(
+          'div[style*="justify-content:center"]',
+        );
+        if (btnRow) {
+          btnRow.innerHTML = "";
+          const closeBtn = document.createElement("a");
+          closeBtn.href = "#";
+          closeBtn.className = "luatools-btn primary Focusable";
+          closeBtn.tabIndex = 0;
+          closeBtn.setAttribute("data-lt-close", "1");
+          closeBtn.style.minWidth = "140px";
+          closeBtn.innerHTML = `<span>${lt("Close")}</span>`;
+          closeBtn.onclick = function (e) {
+            e.preventDefault();
+            overlayEl.remove();
+          };
+          btnRow.appendChild(closeBtn);
+          if (window.GamepadNav) {
+            setTimeout(function () {
+              if (window.GamepadNav) window.GamepadNav.scanElements();
+            }, 50);
+          }
+        }
+      } catch (_) {}
+    };
+
     const poll = function () {
       try {
         const overlayEl = document.querySelector(".luatools-unfix-overlay");
@@ -3255,90 +3556,78 @@
         Millennium.callServerMethod("luatools", "GetUnfixStatus", {
           appid: appid,
           contentScriptQuery: "",
-        }).then(function (res) {
-          try {
-            const payload = typeof res === "string" ? JSON.parse(res) : res;
-            if (payload && payload.success && payload.state) {
-              const state = payload.state;
-              const msgEl = document.getElementById("lt-unfix-progress-msg");
+        })
+          .then(function (res) {
+            try {
+              const payload = typeof res === "string" ? JSON.parse(res) : res;
+              if (payload && payload.success && payload.state) {
+                errorCount = 0;
+                const state = payload.state;
+                const msgEl = document.getElementById("lt-unfix-progress-msg");
 
-              if (state.status === "removing") {
-                if (msgEl)
-                  msgEl.textContent =
-                    state.progress || lt("Removing fix files...");
-                // Continue polling
-                setTimeout(poll, 500);
-              } else if (state.status === "done") {
-                const filesRemoved = state.filesRemoved || 0;
-                if (msgEl)
-                  msgEl.textContent = lt(
-                    "Removed {count} files. Running Steam verification...",
-                  ).replace("{count}", filesRemoved);
-                // Change Hide button to Close button
-                try {
-                  const btnRow = overlayEl.querySelector(
-                    'div[style*="justify-content:center"]',
-                  );
-                  if (btnRow) {
-                    btnRow.innerHTML = "";
-                    const closeBtn = document.createElement("a");
-                    closeBtn.href = "#";
-                    closeBtn.className = "luatools-btn primary";
-                    closeBtn.style.minWidth = "140px";
-                    closeBtn.innerHTML = `<span>${lt("Close")}</span>`;
-                    closeBtn.onclick = function (e) {
-                      e.preventDefault();
-                      overlayEl.remove();
-                    };
-                    btnRow.appendChild(closeBtn);
-                  }
-                } catch (_) {}
+                if (state.status === "removing") {
+                  if (msgEl)
+                    msgEl.textContent =
+                      state.progress || lt("Removing fix files...");
+                  // Continue polling
+                  setTimeout(poll, 500);
+                } else if (state.status === "done") {
+                  const filesRemoved = state.filesRemoved || 0;
+                  if (msgEl)
+                    msgEl.textContent = lt(
+                      "Removed {count} files. Running Steam verification...",
+                    ).replace("{count}", filesRemoved);
+                  showUnfixCloseBtn(overlayEl);
 
-                // Trigger Steam verification after a short delay
-                setTimeout(function () {
-                  try {
-                    const verifyUrl = "steam://validate/" + appid;
-                    window.location.href = verifyUrl;
-                    backendLog("LuaTools: Running verify for appid " + appid);
-                  } catch (_) {}
-                }, 1000);
+                  // Trigger Steam verification after a short delay
+                  setTimeout(function () {
+                    try {
+                      const verifyUrl = "steam://validate/" + appid;
+                      window.location.href = verifyUrl;
+                      backendLog("LuaTools: Running verify for appid " + appid);
+                    } catch (_) {}
+                  }, 1000);
 
-                return; // Stop polling
-              } else if (state.status === "failed") {
-                if (msgEl)
-                  msgEl.textContent = lt("Failed: {error}").replace(
-                    "{error}",
-                    state.error || lt("Unknown error"),
-                  );
-                // Change Hide button to Close button
-                try {
-                  const btnRow = overlayEl.querySelector(
-                    'div[style*="justify-content:center"]',
-                  );
-                  if (btnRow) {
-                    btnRow.innerHTML = "";
-                    const closeBtn = document.createElement("a");
-                    closeBtn.href = "#";
-                    closeBtn.className = "luatools-btn primary";
-                    closeBtn.style.minWidth = "140px";
-                    closeBtn.innerHTML = `<span>${lt("Close")}</span>`;
-                    closeBtn.onclick = function (e) {
-                      e.preventDefault();
-                      overlayEl.remove();
-                    };
-                    btnRow.appendChild(closeBtn);
-                  }
-                } catch (_) {}
-                return; // Stop polling
+                  return; // Stop polling
+                } else if (state.status === "failed") {
+                  if (msgEl)
+                    msgEl.textContent = lt("Failed: {error}").replace(
+                      "{error}",
+                      state.error || lt("Unknown error"),
+                    );
+                  showUnfixCloseBtn(overlayEl);
+                  return; // Stop polling
+                } else {
+                  // Continue polling for unknown states
+                  setTimeout(poll, 500);
+                }
               } else {
-                // Continue polling for unknown states
+                errorCount++;
+                if (errorCount < 10 && document.querySelector(".luatools-unfix-overlay")) {
+                  setTimeout(poll, 500);
+                } else {
+                  showUnfixCloseBtn(overlayEl);
+                }
+              }
+            } catch (err) {
+              backendLog("LuaTools: GetUnfixStatus error: " + err);
+              errorCount++;
+              if (errorCount < 10 && document.querySelector(".luatools-unfix-overlay")) {
                 setTimeout(poll, 500);
+              } else {
+                showUnfixCloseBtn(overlayEl);
               }
             }
-          } catch (err) {
-            backendLog("LuaTools: GetUnfixStatus error: " + err);
-          }
-        });
+          })
+          .catch(function (err) {
+            backendLog("LuaTools: GetUnfixStatus reject: " + err);
+            errorCount++;
+            if (errorCount < 10 && document.querySelector(".luatools-unfix-overlay")) {
+              setTimeout(poll, 500);
+            } else {
+              showUnfixCloseBtn(overlayEl);
+            }
+          });
       } catch (err) {
         backendLog("LuaTools: pollUnfixProgress error: " + err);
       }
@@ -3465,6 +3754,9 @@
 
     const closeIconBtn = document.createElement("a");
     closeIconBtn.href = "#";
+    closeIconBtn.className = "Focusable";
+    closeIconBtn.tabIndex = 0;
+    closeIconBtn.setAttribute("data-lt-close", "1");
     const closeBtnColors = getThemeColors();
     closeIconBtn.style.cssText = `display:flex;align-items:center;justify-content:center;width:36px;height:36px;background:rgba(${closeBtnColors.rgbString},0.08);border:1px solid ${closeBtnColors.border};border-radius:8px;color:${closeBtnColors.accent};font-size:16px;text-decoration:none;transition:all 0.2s ease;cursor:pointer;`;
     closeIconBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
@@ -3668,6 +3960,8 @@
       const btn = document.createElement("a");
       btn.id = "lt-settings-" + id;
       btn.href = "#";
+      btn.className = "Focusable";
+      btn.tabIndex = 0;
       const btnColors = getThemeColors();
       const hasText = text && text.trim().length > 0;
       if (iconHtml) {
@@ -4762,12 +5056,9 @@
                   " " +
                   (state.error || ""),
               );
-              fixDeleteBtn.dataset.busy = "1";
-              fixDeleteBtn.style.opacity = "0.6";
-              fixDeleteBtn.innerHTML =
-                '<span><i class="fa-solid fa-trash"></i> ' +
-                t("settings.installedFixes.delete", "Delete") +
-                "</span>";
+              deleteBtn.dataset.busy = "0";
+              deleteBtn.style.opacity = "1";
+              deleteBtn.innerHTML = '<i class="fa-solid fa-trash"></i>';
               return;
             } else {
               // Still in progress
@@ -4963,6 +5254,8 @@
 
             // ── Toggle pill ────────────────────────────────────────────
             const pill = document.createElement("div");
+            pill.className = "Focusable";
+            pill.tabIndex = 0;
             const isEnabled = api.enabled !== false;
             pill.style.cssText = `width:42px;height:22px;border-radius:11px;cursor:pointer;transition:background 0.2s ease;background:${isEnabled ? rc.accent : "rgba(255,255,255,0.15)"};position:relative;flex-shrink:0;`;
             const knob = document.createElement("div");
@@ -4999,6 +5292,8 @@
             // ── Delete button ──────────────────────────────────────────
             const delBtn = document.createElement("a");
             delBtn.href = "#";
+            delBtn.className = "Focusable";
+            delBtn.tabIndex = 0;
             const dc = getThemeColors();
             delBtn.style.cssText = `display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:6px;background:rgba(255,92,92,0.08);border:1px solid rgba(255,92,92,0.25);color:#ff5c5c;font-size:12px;text-decoration:none;flex-shrink:0;transition:all 0.15s ease;cursor:pointer;`;
             delBtn.innerHTML = '<i class="fa-solid fa-trash"></i>';
@@ -5639,7 +5934,9 @@
 
     const okBtn = document.createElement("a");
     okBtn.href = "#";
-    okBtn.className = "luatools-btn primary";
+    okBtn.className = "luatools-btn primary Focusable";
+    okBtn.tabIndex = 0;
+    okBtn.setAttribute("data-lt-close", "1");
     okBtn.style.cssText =
       "min-width:140px;display:flex;align-items:center;justify-content:center;text-align:center;";
     okBtn.innerHTML = `<span>${lt("Close")}</span>`;
@@ -5735,7 +6032,9 @@
 
     const cancelBtn = document.createElement("a");
     cancelBtn.href = "#";
-    cancelBtn.className = "luatools-btn";
+    cancelBtn.className = "luatools-btn Focusable";
+    cancelBtn.tabIndex = 0;
+    cancelBtn.setAttribute("data-lt-close", "1");
     cancelBtn.style.cssText =
       "flex:1;display:flex;align-items:center;justify-content:center;text-align:center;";
     cancelBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
@@ -5748,7 +6047,8 @@
     };
     const confirmBtn = document.createElement("a");
     confirmBtn.href = "#";
-    confirmBtn.className = "luatools-btn primary";
+    confirmBtn.className = "luatools-btn primary Focusable";
+    confirmBtn.tabIndex = 0;
     confirmBtn.style.cssText =
       "flex:1;display:flex;align-items:center;justify-content:center;text-align:center;";
     confirmBtn.innerHTML = `<span>${lt("Confirm")}</span>`;
@@ -5828,7 +6128,9 @@
 
     const cancelBtn = document.createElement("a");
     cancelBtn.href = "#";
-    cancelBtn.className = "luatools-btn";
+    cancelBtn.className = "luatools-btn Focusable";
+    cancelBtn.tabIndex = 0;
+    cancelBtn.setAttribute("data-lt-close", "1");
     cancelBtn.style.cssText =
       "flex:1;display:flex;align-items:center;justify-content:center;text-align:center;";
     cancelBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
@@ -5838,8 +6140,12 @@
     };
 
     const goBtn = document.createElement("a");
-    goBtn.href = "https://store.steampowered.com/app/" + fullgameAppid;
-    goBtn.className = "luatools-btn primary";
+    goBtn.href =
+      (window.location.pathname.startsWith("/gamepad/")
+        ? "https://store.steampowered.com/gamepad/app/"
+        : "https://store.steampowered.com/app/") + fullgameAppid;
+    goBtn.className = "luatools-btn primary Focusable";
+    goBtn.tabIndex = 0;
     goBtn.style.cssText =
       "flex:1.5;display:flex;align-items:center;justify-content:center;text-align:center;";
     goBtn.innerHTML = `<span>${lt("Go to Base Game")}</span>`;
@@ -5910,7 +6216,9 @@
 
     const cancelBtn = document.createElement("a");
     cancelBtn.href = "#";
-    cancelBtn.className = "luatools-btn";
+    cancelBtn.className = "luatools-btn Focusable";
+    cancelBtn.tabIndex = 0;
+    cancelBtn.setAttribute("data-lt-close", "1");
     cancelBtn.style.cssText =
       "flex:1;display:flex;align-items:center;justify-content:center;text-align:center;";
     cancelBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
@@ -5924,7 +6232,8 @@
 
     const proceedBtn = document.createElement("a");
     proceedBtn.href = "#";
-    proceedBtn.className = "luatools-btn primary";
+    proceedBtn.className = "luatools-btn primary Focusable";
+    proceedBtn.tabIndex = 0;
     proceedBtn.style.cssText =
       "flex:1;display:flex;align-items:center;justify-content:center;text-align:center;";
     proceedBtn.innerHTML = `<span>${lt("Proceed")}</span>`;
@@ -6048,7 +6357,8 @@
 
     const confirmBtn = document.createElement("a");
     confirmBtn.href = "#";
-    confirmBtn.className = "luatools-btn primary";
+    confirmBtn.className = "luatools-btn primary Focusable";
+    confirmBtn.tabIndex = 0;
     confirmBtn.style.minWidth = "160px";
     confirmBtn.style.justifyContent = "center";
     confirmBtn.style.textAlign = "center";
@@ -6140,8 +6450,45 @@
                 .luatools-pill.yellow { background: rgba(255, 193, 7, 0.15); color: #ffc107; border: 1px solid rgba(255, 193, 7, 0.3); }
                 .luatools-pill.orange { background: rgba(255, 136, 0, 0.15); color: #ff8800; border: 1px solid rgba(255, 136, 0, 0.3); }
                 .luatools-pill.gray { background: rgba(150, 150, 150, 0.15); color: #a0a0a0; border: 1px solid rgba(150, 150, 150, 0.3); }
+
+                /* Buttons above the wishlist row on Big Picture / redesigned store pages. */
+                .luatools-button-stack {
+                    display: flex;
+                    flex-direction: column;
+                    gap: 8px;
+                    margin-bottom: 10px;
+                }
+                .luatools-button-stack .luatools-button,
+                .luatools-button-stack .luatools-restart-button {
+                    display: flex !important;
+                    align-items: center !important;
+                    justify-content: center !important;
+                    width: 100% !important;
+                    min-height: 38px !important;
+                    box-sizing: border-box !important;
+                    position: relative !important;
+                    margin-left: 0 !important;
+                    margin-right: 0 !important;
+                    cursor: pointer;
+                }
+                .luatools-button-stack .luatools-button span,
+                .luatools-button-stack .luatools-restart-button span {
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                }
+                .luatools-button-stack .luatools-pills-container {
+                    top: -22px !important;
+                }
+                /* Focus ring for keyboard and controller. */
+                .luatools-button-stack button:focus-visible,
+                .luatools-header-button:focus-visible,
+                .luatools-btn:focus-visible {
+                    outline: 2px solid #66c0f4 !important;
+                    outline-offset: 1px !important;
+                }
             `;
-      document.head.appendChild(style); // This is now separate from the main style block
+      appendToStyleRoot(style);
     }
   }
 
@@ -6189,7 +6536,7 @@
         headerBtn.title = settingsTitle;
         headerBtn.setAttribute("data-tooltip-text", settingsTitle);
         const avatar = headerBtn.querySelector("img");
-        if (avatar) applySteamAvatar(avatar, "LuaTools/luatools-icon.png");
+        if (avatar) applySteamAvatar(avatar);
       }
 
       const libraryDowngradeBtn = document.querySelector(
@@ -6210,11 +6557,21 @@
   }
 
   function getCurrentSteamResourceAppId() {
-    const match = String(window.location.href || "").match(
-      /https:\/\/(?:store\.steampowered\.com|steamcommunity\.com)\/app\/(\d+)/,
-    );
-    const appid = match
-      ? parseInt(match[1], 10)
+    const url = String((window.location && window.location.href) || "");
+    const fallbackMatch =
+      typeof getStoreAppId === "function"
+        ? null
+        : url.match(
+            /https:\/\/store\.steampowered\.com\/(?:gamepad\/)?app\/(\d+)|https:\/\/steamcommunity\.com\/app\/(\d+)/,
+          );
+    const parsedId =
+      typeof getStoreAppId === "function"
+        ? getStoreAppId()
+        : fallbackMatch
+          ? parseInt(fallbackMatch[1] || fallbackMatch[2], 10)
+          : NaN;
+    const appid = !isNaN(parsedId)
+      ? parsedId
       : parseInt(window.__LuaToolsCurrentAppId, 10);
     return Number.isSafeInteger(appid) && appid > 0 ? appid : 0;
   }
@@ -6382,15 +6739,9 @@
 
   function openFixesForCurrentGame() {
     try {
-      const match =
-        window.location.href.match(
-          /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
-        ) ||
-        window.location.href.match(
-          /https:\/\/steamcommunity\.com\/app\/(\d+)/,
-        );
-      const appid = match
-        ? parseInt(match[1], 10)
+      const parsedId = getStoreAppId();
+      const appid = !isNaN(parsedId)
+        ? parsedId
         : window.__LuaToolsCurrentAppId || NaN;
       if (isNaN(appid)) {
         ShowLuaToolsAlert(
@@ -6469,15 +6820,8 @@
   }
 
   function getCurrentDowngradeAppId() {
-    const match =
-      window.location.href.match(
-        /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
-      ) ||
-      window.location.href.match(
-        /https:\/\/steamcommunity\.com\/app\/(\d+)/,
-      );
-    if (!match || !/^[0-9]+$/.test(match[1])) return null;
-    return match[1];
+    const id = getStoreAppId();
+    return !isNaN(id) && id > 0 ? String(id) : null;
   }
 
   function callMillenniumWithTimeout(methodName, argumentsObject) {
@@ -6816,6 +7160,8 @@
     const cancelButton = document.createElement("button");
     cancelButton.type = "button";
     cancelButton.className = "Focusable";
+    cancelButton.tabIndex = 0;
+    cancelButton.setAttribute("data-lt-close", "1");
     cancelButton.style.cssText = `min-width:150px;padding:11px 18px;border:1px solid ${colors.border};border-radius:9px;background:transparent;color:${colors.text};font-size:13px;font-weight:600;cursor:pointer;`;
     cancelButton.textContent = t("common.cancel", "Cancel");
     const continueButton = document.createElement("button");
@@ -7047,7 +7393,8 @@
 
     const addRowBtn = document.createElement("button");
     addRowBtn.type = "button";
-    addRowBtn.className = "luatools-btn";
+    addRowBtn.className = "luatools-btn Focusable";
+    addRowBtn.tabIndex = 0;
     addRowBtn.style.cssText =
       "display:none;align-items:center;justify-content:center;gap:7px;align-self:flex-start;margin-bottom:12px;";
     addRowBtn.innerHTML =
@@ -7057,7 +7404,8 @@
 
     const manualToggle = document.createElement("button");
     manualToggle.type = "button";
-    manualToggle.className = "luatools-btn";
+    manualToggle.className = "luatools-btn Focusable";
+    manualToggle.tabIndex = 0;
     manualToggle.style.cssText =
       "display:inline-flex;align-items:center;justify-content:center;gap:7px;align-self:flex-start;margin-bottom:12px;padding:7px 10px;font-size:11px;";
     manualToggle.innerHTML =
@@ -7094,14 +7442,17 @@
 
     const secondaryBtn = document.createElement("a");
     secondaryBtn.href = "#";
-    secondaryBtn.className = "luatools-btn";
+    secondaryBtn.className = "luatools-btn Focusable";
+    secondaryBtn.tabIndex = 0;
+    secondaryBtn.setAttribute("data-lt-close", "1");
     secondaryBtn.style.cssText =
       "display:flex;align-items:center;justify-content:center;min-width:120px;text-align:center;";
     secondaryBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
 
     const startBtn = document.createElement("a");
     startBtn.href = "#";
-    startBtn.className = "luatools-btn primary";
+    startBtn.className = "luatools-btn primary Focusable";
+    startBtn.tabIndex = 0;
     startBtn.style.cssText =
       "display:flex;align-items:center;justify-content:center;min-width:150px;text-align:center;";
     startBtn.innerHTML =
@@ -8581,8 +8932,9 @@
           currentButton.href = "#";
           currentButton.dataset.appid = String(appid);
           currentButton.className = reference && reference.className
-            ? reference.className + " luatools-resource-link"
-            : "btnv6_blue_hoverfade btn_medium luatools-resource-link";
+            ? reference.className + " luatools-resource-link Focusable"
+            : "btnv6_blue_hoverfade btn_medium luatools-resource-link Focusable";
+          currentButton.tabIndex = 0;
           const label = t("menu.downgrade", "Downgrade");
           const span = document.createElement("span");
           span.textContent = label;
@@ -8692,8 +9044,9 @@
       fixesButton.id = "luatools-fixes-link";
       fixesButton.href = "#";
       fixesButton.className = reference && reference.className
-        ? reference.className + " luatools-resource-link"
-        : "btnv6_blue_hoverfade btn_medium luatools-resource-link";
+        ? reference.className + " luatools-resource-link Focusable"
+        : "btnv6_blue_hoverfade btn_medium luatools-resource-link Focusable";
+      fixesButton.tabIndex = 0;
       const fixesSpan = document.createElement("span");
       fixesSpan.textContent = t("menu.fixesMenu", "Online Fix");
       fixesButton.appendChild(fixesSpan);
@@ -8734,8 +9087,9 @@
         button.id = resource.id;
         button.href = "#";
         button.className = reference && reference.className
-          ? reference.className + " luatools-resource-link"
-          : "btnv6_blue_hoverfade btn_medium luatools-resource-link";
+          ? reference.className + " luatools-resource-link Focusable"
+          : "btnv6_blue_hoverfade btn_medium luatools-resource-link Focusable";
+        button.tabIndex = 0;
         const span = document.createElement("span");
         span.textContent = resource.label;
         button.appendChild(span);
@@ -8761,8 +9115,9 @@
       steamDbButton.id = "luatools-steamdb-link";
       steamDbButton.href = "#";
       steamDbButton.className = reference && reference.className
-        ? reference.className + " luatools-resource-link"
-        : "btnv6_blue_hoverfade btn_medium luatools-resource-link";
+        ? reference.className + " luatools-resource-link Focusable"
+        : "btnv6_blue_hoverfade btn_medium luatools-resource-link Focusable";
+      steamDbButton.tabIndex = 0;
       const steamDbSpan = document.createElement("span");
       steamDbSpan.textContent = "SteamDB";
       steamDbButton.appendChild(steamDbSpan);
@@ -8797,55 +9152,589 @@
     );
   }
 
+  // ── Resilient Store Header & Big Picture Redesign Anchoring ─────────────────
+  function isActionContainer(el) {
+    return (
+      !!el &&
+      (el.id === "gamepadPurchaseOptions" ||
+        el.id === "FeatureTarget_interest-buttons" ||
+        el.id === "FeatureTarget_purchase-options")
+    );
+  }
+
+  function findHeaderLink(fragment) {
+    const links = document.querySelectorAll('a[href*="' + fragment + '"]');
+    for (let i = 0; i < links.length; i++) {
+      const r = links[i].getBoundingClientRect();
+      if (r.width > 0 && r.top < 120) return links[i];
+    }
+    return null;
+  }
+
+  // Anchor on cart/wishlist header row, legacy container, or #global_header;
+  // fall back to a fixed corner button in Big Picture or before the header renders.
+  function findHeaderSlot() {
+    if (window.__LUATOOLS_IS_BIG_PICTURE__) return { float: true };
+    const link = findHeaderLink("/cart/") || findHeaderLink("/wishlist/");
+    if (link && link.parentElement) return { container: link.parentElement };
+    const legacy = document.querySelector("._1wn1lBlAzl3HMRqS1llwie");
+    if (legacy) return { container: legacy };
+    const globalHeader = document.getElementById("global_header");
+    if (globalHeader)
+      return { container: globalHeader.querySelector(".content") || globalHeader };
+    return { float: true };
+  }
+
+  function placeHeaderButtons(libraryBtn, headerBtn) {
+    const slot = findHeaderSlot();
+    if (!slot) return;
+    if (slot.float) {
+      if (headerBtn) headerBtn.classList.add("luatools-header-button--fixed");
+      if (libraryBtn) {
+        libraryBtn.classList.add(
+          "luatools-header-button--fixed",
+          "luatools-downgrade-library-button--fixed",
+        );
+      }
+      const host = document.body || document.documentElement;
+      if (!host) return;
+      if (libraryBtn && libraryBtn.parentElement !== host) host.appendChild(libraryBtn);
+      if (headerBtn && headerBtn.parentElement !== host) host.appendChild(headerBtn);
+      return;
+    }
+    if (headerBtn) {
+      headerBtn.classList.remove("luatools-header-button--fixed");
+      if (headerBtn.parentElement !== slot.container) {
+        slot.container.appendChild(headerBtn);
+      }
+    }
+    if (libraryBtn) {
+      libraryBtn.classList.remove(
+        "luatools-header-button--fixed",
+        "luatools-downgrade-library-button--fixed",
+      );
+      if (headerBtn && headerBtn.parentElement === slot.container) {
+        if (
+          libraryBtn.parentElement !== slot.container ||
+          libraryBtn.nextSibling !== headerBtn
+        ) {
+          slot.container.insertBefore(libraryBtn, headerBtn);
+        }
+      } else if (libraryBtn.parentElement !== slot.container) {
+        slot.container.appendChild(libraryBtn);
+      }
+    }
+  }
+
+  function getActionContainer() {
+    return (
+      document.getElementById("FeatureTarget_interest-buttons") ||
+      document.getElementById("FeatureTarget_purchase-options") ||
+      document.getElementById("gamepadPurchaseOptions")
+    );
+  }
+
+  // Keep one button stack: move a stack left in another container instead of adding a second.
+  function adoptOrphanStack(container) {
+    const ids = [
+      "gamepadPurchaseOptions",
+      "FeatureTarget_purchase-options",
+      "FeatureTarget_interest-buttons",
+    ];
+    for (let i = 0; i < ids.length; i++) {
+      const c = document.getElementById(ids[i]);
+      if (!c || c === container) continue;
+      const s = c.querySelector(":scope > .luatools-button-stack");
+      if (s) {
+        try {
+          container.insertBefore(s, container.firstChild);
+        } catch (_) {}
+        return s;
+      }
+    }
+    return null;
+  }
+
+  function findButtonStack() {
+    const preferred = getActionContainer();
+    if (preferred) {
+      const s = preferred.querySelector(":scope > .luatools-button-stack");
+      if (s) return s;
+    }
+    return document.querySelector(".luatools-button-stack");
+  }
+
+  // Register injected controls with Valve's gamepad focus-nav tree.
+  function registerGamepadFocus(el) {
+    if (!el) return;
+    try {
+      if (typeof window.ForceUpdateFocusElements === "function") {
+        window.ForceUpdateFocusElements(el);
+      } else if (typeof window.InstrumentFocusElements === "function") {
+        window.InstrumentFocusElements(el);
+      }
+    } catch (_) {}
+    try {
+      if (
+        typeof window.RunWhenGamepadNavReady === "function" &&
+        !window.__ltNavReadyHooked
+      ) {
+        window.__ltNavReadyHooked = true;
+        window.RunWhenGamepadNavReady(function () {
+          try {
+            const s = document.querySelector(".luatools-button-stack");
+            if (s && typeof window.InstrumentFocusElements === "function") {
+              window.InstrumentFocusElements(s);
+            }
+          } catch (_) {}
+        });
+      }
+    } catch (_) {}
+  }
+
+  function findReferenceButton() {
+    return (
+      document.querySelector("#gamepadPurchaseOptions button") ||
+      document.querySelector("#FeatureTarget_interest-buttons button") ||
+      document.querySelector("#FeatureTarget_purchase-options button") ||
+      document.querySelector("#queueBtnFollow") ||
+      document.querySelector(".gamepage_buttons a") ||
+      document.querySelector(".apphub_ActionButtons a")
+    );
+  }
+
+  function updateStatusPills(container, appidOverride) {
+    try {
+      if (!container) return;
+      const parsedId = getStoreAppId();
+      const appid =
+        appidOverride ||
+        (!isNaN(parsedId) ? parsedId : window.__LuaToolsCurrentAppId || NaN);
+      if (isNaN(appid)) return;
+
+      const pillBtn = container.querySelector(".luatools-button");
+      if (!pillBtn) return;
+
+      const existingPills = pillBtn.querySelector(".luatools-pills-container");
+      if (
+        existingPills &&
+        existingPills.dataset.appid === String(appid) &&
+        existingPills.dataset.content
+      ) {
+        return;
+      }
+
+      fetchGamesDatabase()
+        .then(function (db) {
+          const btn = container.querySelector(".luatools-button");
+          if (!btn || !btn.isConnected) return;
+
+          let pillsContainer = btn.querySelector(".luatools-pills-container");
+          if (!pillsContainer) {
+            pillsContainer = document.createElement("div");
+            pillsContainer.className = "luatools-pills-container";
+            btn.appendChild(pillsContainer);
+          }
+          pillsContainer.dataset.appid = String(appid);
+
+          const key = String(appid);
+          const gameData = db && db[key] ? db[key] : null;
+
+          const drmNotice = document.querySelector(".DRM_notice");
+          const hasDenuvo =
+            drmNotice && drmNotice.textContent.includes("Denuvo");
+
+          return fetchFixes(appid).then(function (fixesData) {
+            if (!btn.isConnected) return;
+            const hasFixes =
+              fixesData &&
+              ((fixesData.genericFix && fixesData.genericFix.status === 200) ||
+                (fixesData.onlineFix && fixesData.onlineFix.status === 200));
+            const showDenuvoPill = hasDenuvo && !hasFixes;
+
+            const cacheKey = JSON.stringify({
+              d: gameData || "untested",
+              showDenuvo: showDenuvoPill,
+              hasFixes: hasFixes,
+            });
+
+            if (pillsContainer.dataset.content === cacheKey) return;
+            pillsContainer.dataset.content = cacheKey;
+
+            pillsContainer.innerHTML = "";
+
+            let status = "untested";
+            if (gameData && typeof gameData.playable !== "undefined") {
+              if (gameData.playable === 1) status = "playable";
+              else if (gameData.playable === 0) status = "unplayable";
+              else if (gameData.playable === 2) status = "needs_fixes";
+            }
+
+            if (status === "untested" && hasFixes) {
+              status = "needs_fixes";
+            }
+
+            if (status !== "untested") {
+              const pill = document.createElement("span");
+              pill.className = "luatools-pill";
+              if (status === "playable") {
+                pill.classList.add("green");
+                pill.textContent = t("gameStatus.playable", "Playable");
+              } else if (status === "unplayable") {
+                pill.classList.add("red");
+                pill.textContent = t("gameStatus.unplayable", "Unplayable");
+              } else if (status === "needs_fixes") {
+                pill.classList.add("yellow");
+                pill.textContent = t("gameStatus.needsFixes", "Needs fixes");
+              }
+              pillsContainer.appendChild(pill);
+            }
+
+            btn.style.opacity = "";
+            btn.style.pointerEvents = "";
+            btn.style.cursor = "";
+            const span = btn.querySelector("span");
+            if (span && span.textContent === "Unplayable") {
+              span.textContent = lt("Add via LuaTools");
+            }
+
+            if (showDenuvoPill) {
+              const pill = document.createElement("span");
+              pill.className = "luatools-pill orange";
+              pill.textContent = t("gameStatus.denuvo", "Denuvo");
+              pillsContainer.appendChild(pill);
+            }
+          });
+        })
+        .catch(function () {});
+    } catch (_) {}
+  }
+
+  function insertAddButton(stackEl) {
+    if (!stackEl || stackEl.querySelector(".luatools-button")) return;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.tabIndex = 0;
+    b.className =
+      "btnv6_blue_hoverfade btn_medium luatools-button Focusable";
+    const label = lt("Add via LuaTools");
+    b.title = label;
+    b.setAttribute("data-tooltip-text", label);
+    const sp = document.createElement("span");
+    sp.textContent = label;
+    b.appendChild(sp);
+    stackEl.appendChild(b);
+    window.__LuaToolsButtonInserted = true;
+    updateStatusPills(stackEl);
+    backendLog("LuaTools BPM Add button inserted");
+  }
+
+  function ensureNewDesignStoreButtons(container) {
+    try {
+      ensureStyles();
+
+      const preferred = getActionContainer();
+      if (preferred && preferred !== container) {
+        ensureNewDesignStoreButtons(preferred);
+        return;
+      }
+
+      let stack = container.querySelector(":scope > .luatools-button-stack");
+      if (!stack) {
+        stack = adoptOrphanStack(container) || document.createElement("div");
+        stack.className = "luatools-button-stack";
+        container.insertBefore(stack, container.firstChild);
+      } else if (container.firstChild !== stack) {
+        container.insertBefore(stack, container.firstChild);
+      }
+
+      if (!stack.querySelector(".luatools-restart-button")) {
+        const rb = document.createElement("button");
+        rb.type = "button";
+        rb.tabIndex = 0;
+        rb.className =
+          "btnv6_blue_hoverfade btn_medium luatools-restart-button Focusable";
+        const rtext = lt("Restart Steam");
+        rb.title = rtext;
+        rb.setAttribute("data-tooltip-text", rtext);
+        const rsp = document.createElement("span");
+        rsp.textContent = rtext;
+        rb.appendChild(rsp);
+        rb.addEventListener("click", function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          askRestartConfirmation();
+        });
+        stack.appendChild(rb);
+        window.__LuaToolsRestartInserted = true;
+        backendLog("LuaTools BPM Restart button inserted");
+      }
+
+      if (
+        !stack.querySelector(".luatools-button") &&
+        window.__LuaToolsGameAdded !== true &&
+        !window.__LuaToolsButtonInserted
+      ) {
+        const appid = getStoreAppId();
+        if (
+          !isNaN(appid) &&
+          typeof Millennium !== "undefined" &&
+          typeof Millennium.callServerMethod === "function"
+        ) {
+          if (
+            window.__LuaToolsPresenceCheckInFlight &&
+            window.__LuaToolsPresenceCheckAppId === appid &&
+            Date.now() - (window.__LuaToolsPresenceCheckAt || 0) >= 8000
+          ) {
+            window.__LuaToolsPresenceCheckInFlight = false;
+          }
+          if (
+            !window.__LuaToolsPresenceCheckInFlight ||
+            window.__LuaToolsPresenceCheckAppId !== appid
+          ) {
+            window.__LuaToolsPresenceCheckInFlight = true;
+            window.__LuaToolsPresenceCheckAt = Date.now();
+            window.__LuaToolsPresenceCheckAppId = appid;
+            window.__LuaToolsCurrentAppId = appid;
+            Millennium.callServerMethod("luatools", "HasLuaToolsForApp", {
+              appid,
+              contentScriptQuery: "",
+            })
+              .then(function (payload) {
+                return typeof payload === "string"
+                  ? JSON.parse(payload)
+                  : payload;
+              })
+              .then(function (payload) {
+                window.__LuaToolsPresenceCheckInFlight = false;
+                if (getStoreAppId() !== appid) return;
+                if (payload && payload.success && payload.exists === true) {
+                  window.__LuaToolsGameAdded = true;
+                  backendLog(
+                    "LuaTools already present for this app; BPM Add button withheld",
+                  );
+                  return;
+                }
+                insertAddButton(findButtonStack());
+              })
+              .catch(function () {
+                window.__LuaToolsPresenceCheckInFlight = false;
+                if (getStoreAppId() !== appid) return;
+                insertAddButton(findButtonStack());
+              });
+          }
+        } else {
+          insertAddButton(stack);
+        }
+      } else if (stack.querySelector(".luatools-button")) {
+        updateStatusPills(stack);
+      }
+
+      if (window.__LuaToolsGameAdded === true) {
+        const ab = stack.querySelector(".luatools-button");
+        if (ab && ab.parentElement) ab.parentElement.removeChild(ab);
+      }
+
+      ensureStandaloneDowngradeButton();
+      registerGamepadFocus(stack);
+
+      try {
+        if (!window.__LuaToolsBpmObservers)
+          window.__LuaToolsBpmObservers =
+            typeof WeakMap !== "undefined" ? new WeakMap() : null;
+        const have =
+          window.__LuaToolsBpmObservers &&
+          window.__LuaToolsBpmObservers.get(container);
+        if (!have) {
+          const obs = new MutationObserver(function () {
+            clearTimeout(window.__LuaToolsBpmObsTimer);
+            window.__LuaToolsBpmObsTimer = setTimeout(function () {
+              try {
+                ensureNewDesignStoreButtons(container);
+              } catch (_) {}
+            }, 250);
+          });
+          obs.observe(container, { childList: true, subtree: false });
+          if (window.__LuaToolsBpmObservers)
+            window.__LuaToolsBpmObservers.set(container, obs);
+        }
+      } catch (_) {}
+    } catch (e) {
+      backendLog("LuaTools: ensureNewDesignStoreButtons error: " + e);
+    }
+  }
+
+  // ── Controller/keyboard overlay plumbing ────────────────────────────────────
+  window.__LuaToolsOpenMenu = showSettingsPopup;
+
+  // Close the visually topmost open LuaTools overlay by clicking its dismiss control.
+  window.__LuaToolsCloseTopOverlay = function () {
+    try {
+      const selectors = [
+        ".luatools-overlay",
+        ".luatools-settings-overlay",
+        ".luatools-fixes-results-overlay",
+        ".luatools-loading-fixes-overlay",
+        ".luatools-unfix-overlay",
+        ".luatools-custom-api-overlay",
+        ".luatools-settings-manager-overlay",
+        ".luatools-alert-overlay",
+        ".luatools-confirm-overlay",
+        ".luatools-downgrade-game-picker-overlay",
+        ".luatools-downgrade-overlay",
+        ".luatools-loadedapps-overlay",
+      ];
+      let top = null;
+      let topZ = -Infinity;
+      const found = document.querySelectorAll(selectors.join(", "));
+      for (let i = 0; i < found.length; i++) {
+        const el = found[i];
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const z = parseInt(window.getComputedStyle(el).zIndex, 10);
+        const effectiveZ = isNaN(z) ? 0 : z;
+        if (effectiveZ >= topZ) {
+          topZ = effectiveZ;
+          top = el;
+        }
+      }
+      if (!top) return false;
+      const closers = top.querySelectorAll(
+        "[data-lt-close], .luatools-hide-btn",
+      );
+      let closer = null;
+      for (let j = 0; j < closers.length; j++) {
+        const r = closers[j].getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          closer = closers[j];
+          break;
+        }
+      }
+      if (!closer && closers.length > 0) closer = closers[0];
+      if (closer && closer.click) {
+        closer.click();
+        return true;
+      }
+      top.remove();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  // Capture-phase window listeners beat Steam's document listeners so Esc/Backspace
+  // closes our overlay without also navigating the Steam store view back.
+  window.addEventListener(
+    "keydown",
+    function (e) {
+      try {
+        if (e.key !== "Escape" && e.key !== "Backspace") return;
+        const t = e.target;
+        if (
+          t &&
+          (t.tagName === "INPUT" ||
+            t.tagName === "TEXTAREA" ||
+            t.tagName === "SELECT" ||
+            t.isContentEditable)
+        )
+          return;
+        if (
+          !document.querySelector(
+            ".luatools-overlay, .luatools-settings-overlay, .luatools-fixes-results-overlay, .luatools-loading-fixes-overlay, .luatools-unfix-overlay, .luatools-custom-api-overlay, .luatools-settings-manager-overlay, .luatools-alert-overlay, .luatools-confirm-overlay, .luatools-downgrade-game-picker-overlay, .luatools-downgrade-overlay, .luatools-loadedapps-overlay",
+          )
+        )
+          return;
+        if (
+          window.__LuaToolsCloseTopOverlay &&
+          window.__LuaToolsCloseTopOverlay()
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      } catch (_) {}
+    },
+    true,
+  );
+
+  window.addEventListener(
+    "keydown",
+    function (e) {
+      try {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const t = e.target;
+        if (!t || !t.closest) return;
+        if (
+          t.tagName === "INPUT" ||
+          t.tagName === "TEXTAREA" ||
+          t.tagName === "SELECT" ||
+          t.isContentEditable
+        )
+          return;
+        const ov = t.closest(
+          ".luatools-overlay, .luatools-settings-overlay, .luatools-fixes-results-overlay, .luatools-loading-fixes-overlay, .luatools-unfix-overlay, .luatools-custom-api-overlay, .luatools-settings-manager-overlay, .luatools-alert-overlay, .luatools-confirm-overlay, .luatools-downgrade-game-picker-overlay, .luatools-downgrade-overlay, .luatools-loadedapps-overlay",
+        );
+        if (!ov) return;
+        const tabindex = t.getAttribute && t.getAttribute("tabindex");
+        if (tabindex !== null && tabindex !== "-1") {
+          e.preventDefault();
+          t.click();
+        }
+      } catch (_) {}
+    },
+    true,
+  );
+
+  // Re-place header buttons as the store header lays out, and re-home the BPM stack
+  // when #FeatureTarget_interest-buttons mounts after #gamepadPurchaseOptions.
+  setInterval(function () {
+    try {
+      ensureHeaderButton();
+      const hasLegacyDesktopContainer =
+        !window.__LUATOOLS_IS_BIG_PICTURE__ &&
+        !!document.querySelector(
+          ".steamdb-buttons, [data-steamdb-buttons], .apphub_OtherSiteInfo",
+        );
+      if (hasLegacyDesktopContainer) return;
+      const curStack = document.querySelector(".luatools-button-stack");
+      const pref = getActionContainer();
+      if (!pref) return;
+      if (!curStack || curStack.parentElement !== pref) {
+        ensureNewDesignStoreButtons(pref);
+      }
+    } catch (_) {}
+  }, 1500);
+
   // Function to add the LuaTools button
   // Add throttle to prevent excessive executions
   let lastButtonCheckTime = 0;
   const BUTTON_CHECK_THROTTLE = 500; // Only run once every 500ms
 
-  function addLuaToolsButton() {
-    // Throttle to prevent blocking gamepad input
-    const now = Date.now();
-    if (now - lastButtonCheckTime < BUTTON_CHECK_THROTTLE) {
-      return; // Skip this execution, too soon
-    }
-    lastButtonCheckTime = now;
-
-    // Track current URL to detect page changes
-    const currentUrl = window.location.href;
-    if (window.__LuaToolsLastUrl !== currentUrl) {
-      // Page changed - reset button insertion flag and update translations
-      window.__LuaToolsLastUrl = currentUrl;
-      window.__LuaToolsButtonInserted = false;
-      window.__LuaToolsRestartInserted = false;
-      window.__LuaToolsIconInserted = false;
-      window.__LuaToolsHeaderInserted = false;
-      window.__LuaToolsPresenceCheckInFlight = false;
-      window.__LuaToolsPresenceCheckAppId = undefined;
-      // Ensure translations are loaded and update existing buttons
-      ensureTranslationsLoaded(false).then(function () {
-        updateButtonTranslations();
-      });
-    }
-
-    // Store Header Button Logic (always visible)
-    const headerContainer = document.querySelector("._1wn1lBlAzl3HMRqS1llwie");
-    if (
-      headerContainer &&
-      !document.querySelector(
-        "button.luatools-header-button:not(.luatools-downgrade-library-button)",
-      ) &&
-      !window.__LuaToolsHeaderInserted
-    ) {
+  function ensureHeaderButton() {
+    // Store pages only.
+    if (window.location.hostname !== "store.steampowered.com") return;
+    let headerBtn = document.querySelector(
+      "button.luatools-header-button:not(.luatools-downgrade-library-button)",
+    );
+    if (!headerBtn) {
       ensureLuaToolsStyles();
-      const headerBtn = document.createElement("button");
+      headerBtn = document.createElement("button");
       headerBtn.type = "button";
       headerBtn.className = "luatools-header-button Focusable";
-      headerBtn.tabIndex = "0";
+      headerBtn.tabIndex = 0;
       headerBtn.title = getDisplayBrand() + " Settings";
       headerBtn.setAttribute(
         "data-tooltip-text",
         getDisplayBrand() + " Settings",
       );
+
+      const fallbackSvg = document.createElement("span");
+      fallbackSvg.className = "luatools-header-fallback";
+      fallbackSvg.style.cssText =
+        "display:inline-flex;align-items:center;justify-content:center;";
+      fallbackSvg.innerHTML =
+        '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="' +
+        getDisplayBrand() +
+        '"><path fill="currentColor" d="M12 8a4 4 0 100 8 4 4 0 000-8zm9.94 3.06l-2.12-.35a7.962 7.962 0 00-1.02-2.46l1.29-1.72a.75.75 0 00-.09-.97l-1.41-1.41a.75.75 0 00-.97-.09l-1.72 1.29c-.77-.44-1.6-.78-2.46-1.02L13.06 2.06A.75.75 0 0012.31 2h-1.62a.75.75 0 00-.75.65l-.35 2.12a7.962 7.962 0 00-2.46 1.02L5 4.6a.75.75 0 00-.97.09L2.62 6.1a.75.75 0 00-.09.97l1.29 1.72c-.44.77-.78 1.6-1.02 2.46l-2.12.35a.75.75 0 00-.65.75v1.62c0 .37.27.69.63.75l2.14.36c.24.86.58 1.69 1.02 2.46L2.53 18a.75.75 0 00.09.97l1.41 1.41c.26.26.67.29.97.09l1.72-1.29c.77.44 1.6.78 2.46 1.02l.35 2.12c.06.36.38.63.75.63h1.62c.37 0 .69-.27.75-.63l.36-2.14c.86-.24 1.69-.58 2.46-1.02l1.72 1.29c.3.2.71.17.97-.09l1.41-1.41c.26-.26.29-.67.09-.97l-1.29-1.72c.44-.77.78-1.6 1.02-2.46l2.12-.35c.36-.06.63-.38.63-.75v-1.62a.75.75 0 00-.65-.75z"/></svg>';
 
       const img = document.createElement("img");
       img.style.height = "18px";
@@ -8853,17 +9742,20 @@
       img.style.verticalAlign = "middle";
       img.style.borderRadius = "50%";
       img.style.objectFit = "cover";
+      img.style.display = "none";
 
+      img.onload = function () {
+        img.style.display = "";
+        fallbackSvg.style.display = "none";
+      };
       img.onerror = function () {
-        // cogwheel fallback
-        headerBtn.innerHTML =
-          '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="' +
-          getDisplayBrand() +
-          '"><path fill="currentColor" d="M12 8a4 4 0 100 8 4 4 0 000-8zm9.94 3.06l-2.12-.35a7.962 7.962 0 00-1.02-2.46l1.29-1.72a.75.75 0 00-.09-.97l-1.41-1.41a.75.75 0 00-.97-.09l-1.72 1.29c-.77-.44-1.6-.78-2.46-1.02L13.06 2.06A.75.75 0 0012.31 2h-1.62a.75.75 0 00-.75.65l-.35 2.12a7.962 7.962 0 00-2.46 1.02L5 4.6a.75.75 0 00-.97.09L2.62 6.1a.75.75 0 00-.09.97l1.29 1.72c-.44.77-.78 1.6-1.02 2.46l-2.12.35a.75.75 0 00-.65.75v1.62c0 .37.27.69.63.75l2.14.36c.24.86.58 1.69 1.02 2.46L2.53 18a.75.75 0 00.09.97l1.41 1.41c.26.26.67.29.97.09l1.72-1.29c.77.44 1.6.78 2.46 1.02l.35 2.12c.06.36.38.63.75.63h1.62c.37 0 .69-.27.75-.63l.36-2.14c.86-.24 1.69-.58 2.46-1.02l1.72 1.29c.3.2.71.17.97-.09l1.41-1.41c.26-.26.29-.67.09-.97l-1.29-1.72c.44-.77.78-1.6 1.02-2.46l2.12-.35c.36-.06.63-.38.63-.75v-1.62a.75.75 0 00-.65-.75z"/></svg>';
+        img.style.display = "none";
+        fallbackSvg.style.display = "inline-flex";
       };
 
-      applySteamAvatar(img, "LuaTools/luatools-icon.png");
+      applySteamAvatar(img);
 
+      headerBtn.appendChild(fallbackSvg);
       headerBtn.appendChild(img);
 
       headerBtn.onclick = function (e) {
@@ -8871,24 +9763,19 @@
         showSettingsPopup();
       };
 
-      headerContainer.appendChild(headerBtn);
-      window.__LuaToolsHeaderInserted = true;
+      registerGamepadFocus(headerBtn);
       backendLog("Inserted store header button");
     }
 
-    // This entry point is deliberately independent of the current store AppID:
-    // it opens a live inventory built from every appmanifest in every Steam
-    // library.  The app-page button below remains a convenient shortcut.
-    if (
-      headerContainer &&
-      !document.querySelector(".luatools-downgrade-library-button")
-    ) {
+    // Installed-game downgrade picker button (independent of the current store AppID).
+    let libraryBtn = document.querySelector(".luatools-downgrade-library-button");
+    if (!libraryBtn) {
       ensureLuaToolsStyles();
-      const libraryBtn = document.createElement("button");
+      libraryBtn = document.createElement("button");
       libraryBtn.type = "button";
       libraryBtn.className =
         "luatools-header-button luatools-downgrade-library-button Focusable";
-      libraryBtn.tabIndex = "0";
+      libraryBtn.tabIndex = 0;
       const pickerTitle = t(
         "menu.downgradeLibrary",
         "Downgrade an installed game",
@@ -8906,16 +9793,39 @@
         event.preventDefault();
         showInstalledGamePicker();
       };
-      const settingsButton = document.querySelector(
-        "button.luatools-header-button:not(.luatools-downgrade-library-button)",
-      );
-      if (settingsButton && settingsButton.parentElement === headerContainer) {
-        headerContainer.insertBefore(libraryBtn, settingsButton);
-      } else {
-        headerContainer.appendChild(libraryBtn);
-      }
+      registerGamepadFocus(libraryBtn);
       backendLog("Inserted installed-game downgrade picker button");
     }
+
+    placeHeaderButtons(libraryBtn, headerBtn);
+  }
+
+  function addLuaToolsButton(force) {
+    // Throttle to prevent blocking gamepad input; bypass when forced by observers/retries.
+    const now = Date.now();
+    if (!force && now - lastButtonCheckTime < BUTTON_CHECK_THROTTLE) {
+      return; // Skip this execution, too soon
+    }
+    lastButtonCheckTime = now;
+
+    // Track current URL to detect page changes
+    const currentUrl = window.location.href;
+    if (window.__LuaToolsLastUrl !== currentUrl) {
+      // Page changed - reset button insertion flag and update translations
+      window.__LuaToolsLastUrl = currentUrl;
+      window.__LuaToolsButtonInserted = false;
+      window.__LuaToolsGameAdded = false;
+      window.__LuaToolsRestartInserted = false;
+      window.__LuaToolsIconInserted = false;
+      window.__LuaToolsPresenceCheckInFlight = false;
+      window.__LuaToolsPresenceCheckAppId = undefined;
+      // Ensure translations are loaded and update existing buttons
+      ensureTranslationsLoaded(false).then(function () {
+        updateButtonTranslations();
+      });
+    }
+
+    ensureHeaderButton();
 
     // Check if we're in Big Picture mode
     const isBigPicture = window.__LUATOOLS_IS_BIG_PICTURE__;
@@ -8923,19 +9833,35 @@
     // Look for the appropriate container based on mode
     let targetContainer;
     if (isBigPicture) {
-      // In Big Picture mode, use the queue button's parent as reference
       const queueBtn = document.querySelector("#queueBtnFollow");
-      targetContainer = queueBtn ? queueBtn.parentElement : null;
+      if (queueBtn && queueBtn.parentElement) {
+        targetContainer = queueBtn.parentElement;
+      } else {
+        targetContainer =
+          document.querySelector("#FeatureTarget_interest-buttons") ||
+          document.querySelector("#FeatureTarget_purchase-options") ||
+          document.querySelector("#gamepadPurchaseOptions") ||
+          document.querySelector(".gamepage_buttons") ||
+          document.querySelector(".apphub_ActionButtons");
+      }
     } else {
-      // In normal mode, use the SteamDB buttons container
       targetContainer =
         document.querySelector(".steamdb-buttons") ||
         document.querySelector("[data-steamdb-buttons]") ||
-        document.querySelector(".apphub_OtherSiteInfo");
+        document.querySelector(".apphub_OtherSiteInfo") ||
+        document.querySelector("#FeatureTarget_interest-buttons") ||
+        document.querySelector("#FeatureTarget_purchase-options") ||
+        document.querySelector("#gamepadPurchaseOptions");
     }
 
     if (targetContainer) {
       const steamdbContainer = targetContainer;
+
+      if (isActionContainer(steamdbContainer)) {
+        ensureNewDesignStoreButtons(steamdbContainer);
+        return;
+      }
+
       ensureAkramResourceButtons(steamdbContainer);
 
       // Status Pills Logic
@@ -8948,11 +9874,13 @@
       }
 
       // Check if button already exists to avoid duplicates
-      if (!existingBtn && !window.__LuaToolsButtonInserted) {
-        // Create the LuaTools button modeled after existing SteamDB/PCGW buttons
-        // In Big Picture mode, use queue button as reference; otherwise use first link in container
-        let referenceBtn = isBigPicture
-          ? document.querySelector("#queueBtnFollow")
+      if (
+        !existingBtn &&
+        !window.__LuaToolsButtonInserted &&
+        window.__LuaToolsGameAdded !== true
+      ) {
+        const referenceBtn = isBigPicture
+          ? findReferenceButton()
           : steamdbContainer.querySelector("a");
 
         // Use same custom button for both modes
@@ -8961,11 +9889,12 @@
         // Copy classes from an existing button to match look-and-feel, but set our own label
         if (referenceBtn && referenceBtn.className) {
           luatoolsButton.className =
-            referenceBtn.className + " luatools-button";
+            referenceBtn.className + " luatools-button Focusable";
         } else {
           luatoolsButton.className =
-            "btnv6_blue_hoverfade btn_medium luatools-button";
+            "btnv6_blue_hoverfade btn_medium luatools-button Focusable";
         }
+        luatoolsButton.tabIndex = 0;
         const span = document.createElement("span");
         const addViaText = lt("Add via LuaTools");
         span.textContent = addViaText;
@@ -8991,236 +9920,86 @@
           );
         });
 
+        const insertLegacyAddBtn = function () {
+          if (
+            !steamdbContainer.isConnected ||
+            document.querySelector(".luatools-button") ||
+            window.__LuaToolsButtonInserted
+          ) {
+            return;
+          }
+          steamdbContainer.insertBefore(
+            luatoolsButton,
+            steamdbContainer.firstChild,
+          );
+          window.__LuaToolsButtonInserted = true;
+          ensureAkramResourceButtons(steamdbContainer);
+          registerGamepadFocus(steamdbContainer);
+          updateStatusPills(steamdbContainer);
+          backendLog("LuaTools button inserted");
+        };
+
         // Before inserting, ask backend if LuaTools already exists for this appid
         try {
-          const match =
-            window.location.href.match(
-              /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
-            ) ||
-            window.location.href.match(
-              /https:\/\/steamcommunity\.com\/app\/(\d+)/,
-            );
-          const appid = match ? parseInt(match[1], 10) : NaN;
+          const appid = getStoreAppId();
           if (
             !isNaN(appid) &&
             typeof Millennium !== "undefined" &&
             typeof Millennium.callServerMethod === "function"
           ) {
-            // prevent multiple concurrent checks
             if (
               window.__LuaToolsPresenceCheckInFlight &&
-              window.__LuaToolsPresenceCheckAppId === appid
+              window.__LuaToolsPresenceCheckAppId === appid &&
+              Date.now() - (window.__LuaToolsPresenceCheckAt || 0) >= 8000
             ) {
-              return;
+              window.__LuaToolsPresenceCheckInFlight = false;
             }
-            window.__LuaToolsPresenceCheckInFlight = true;
-            window.__LuaToolsPresenceCheckAppId = appid;
-            window.__LuaToolsCurrentAppId = appid;
-            Millennium.callServerMethod("luatools", "HasLuaToolsForApp", {
-              appid,
-              contentScriptQuery: "",
-            }).then(function (res) {
-              try {
-                const payload = typeof res === "string" ? JSON.parse(res) : res;
-                if (payload && payload.success && payload.exists === true) {
-                  backendLog(
-                    "LuaTools already present for this app; not inserting button",
-                  );
-                  window.__LuaToolsPresenceCheckInFlight = false;
-                  return; // do not insert
-                }
-                // Re-check in case another caller inserted during async
-                if (
-                  !document.querySelector(".luatools-button") &&
-                  !window.__LuaToolsButtonInserted
-                ) {
-                  // Insert after restart button (order: Restart → Add)
-                  steamdbContainer.insertBefore(
-                    luatoolsButton,
-                    steamdbContainer.firstChild,
-                  );
-                  window.__LuaToolsButtonInserted = true;
-                  ensureAkramResourceButtons(steamdbContainer);
-                  backendLog("LuaTools button inserted");
-                }
-                window.__LuaToolsPresenceCheckInFlight = false;
-              } catch (_) {
-                if (
-                  !document.querySelector(".luatools-button") &&
-                  !window.__LuaToolsButtonInserted
-                ) {
-                  steamdbContainer.insertBefore(
-                    luatoolsButton,
-                    steamdbContainer.firstChild,
-                  );
-                  window.__LuaToolsButtonInserted = true;
-                  ensureAkramResourceButtons(steamdbContainer);
-                  backendLog("LuaTools button inserted");
-                }
-                window.__LuaToolsPresenceCheckInFlight = false;
-              }
-            });
-          } else {
             if (
-              !document.querySelector(".luatools-button") &&
-              !window.__LuaToolsButtonInserted
+              !window.__LuaToolsPresenceCheckInFlight ||
+              window.__LuaToolsPresenceCheckAppId !== appid
             ) {
-              // Insert after restart button (order: Restart → Add)
-              steamdbContainer.insertBefore(
-                luatoolsButton,
-                steamdbContainer.firstChild,
-              );
-              window.__LuaToolsButtonInserted = true;
-              ensureAkramResourceButtons(steamdbContainer);
-              backendLog("LuaTools button inserted");
+              window.__LuaToolsPresenceCheckInFlight = true;
+              window.__LuaToolsPresenceCheckAt = Date.now();
+              window.__LuaToolsPresenceCheckAppId = appid;
+              window.__LuaToolsCurrentAppId = appid;
+              Millennium.callServerMethod("luatools", "HasLuaToolsForApp", {
+                appid,
+                contentScriptQuery: "",
+              })
+                .then(function (res) {
+                  window.__LuaToolsPresenceCheckInFlight = false;
+                  if (getStoreAppId() !== appid) return;
+                  try {
+                    const payload =
+                      typeof res === "string" ? JSON.parse(res) : res;
+                    if (payload && payload.success && payload.exists === true) {
+                      window.__LuaToolsGameAdded = true;
+                      backendLog(
+                        "LuaTools already present for this app; not inserting button",
+                      );
+                      return;
+                    }
+                    insertLegacyAddBtn();
+                  } catch (_) {
+                    insertLegacyAddBtn();
+                  }
+                })
+                .catch(function () {
+                  window.__LuaToolsPresenceCheckInFlight = false;
+                  if (getStoreAppId() !== appid) return;
+                  insertLegacyAddBtn();
+                });
             }
+          } else {
+            insertLegacyAddBtn();
           }
         } catch (_) {
-          if (
-            !document.querySelector(".luatools-button") &&
-            !window.__LuaToolsButtonInserted
-          ) {
-            steamdbContainer.insertBefore(
-              luatoolsButton,
-              steamdbContainer.firstChild,
-            );
-            window.__LuaToolsButtonInserted = true;
-            ensureAkramResourceButtons(steamdbContainer);
-            backendLog("LuaTools button inserted");
-          }
+          insertLegacyAddBtn();
         }
       }
 
-      // status pills — only run once per appid
-      try {
-        const match =
-          window.location.href.match(
-            /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
-          ) ||
-          window.location.href.match(
-            /https:\/\/steamcommunity\.com\/app\/(\d+)/,
-          );
-        const appid = match
-          ? parseInt(match[1], 10)
-          : window.__LuaToolsCurrentAppId || NaN;
-
-        if (!isNaN(appid)) {
-          const pillBtn = steamdbContainer.querySelector(".luatools-button");
-          if (pillBtn) {
-            // Skip if pills already built for this appid
-            var existingPills = pillBtn.querySelector(
-              ".luatools-pills-container",
-            );
-            if (
-              !(
-                existingPills &&
-                existingPills.dataset.appid === String(appid) &&
-                existingPills.dataset.content
-              )
-            ) {
-              fetchGamesDatabase().then(function (db) {
-                const btn = steamdbContainer.querySelector(".luatools-button");
-                if (!btn) return;
-
-                let pillsContainer = btn.querySelector(
-                  ".luatools-pills-container",
-                );
-
-                if (!pillsContainer) {
-                  pillsContainer = document.createElement("div");
-                  pillsContainer.className = "luatools-pills-container";
-                  btn.appendChild(pillsContainer);
-                }
-                pillsContainer.dataset.appid = String(appid);
-
-                const key = String(appid);
-                const gameData = db && db[key] ? db[key] : null;
-
-                // check denuvo
-                const drmNotice = document.querySelector(".DRM_notice");
-                const hasDenuvo =
-                  drmNotice && drmNotice.textContent.includes("Denuvo");
-
-                fetchFixes(appid).then(function (fixesData) {
-                  const hasFixes =
-                    fixesData &&
-                    ((fixesData.genericFix &&
-                      fixesData.genericFix.status === 200) ||
-                      (fixesData.onlineFix &&
-                        fixesData.onlineFix.status === 200));
-                  const showDenuvoPill = hasDenuvo && !hasFixes;
-
-                  const cacheKey = JSON.stringify({
-                    d: gameData || "untested",
-                    showDenuvo: showDenuvoPill,
-                    hasFixes: hasFixes,
-                  });
-
-                  if (pillsContainer.dataset.content === cacheKey) return;
-                  pillsContainer.dataset.content = cacheKey;
-
-                  pillsContainer.innerHTML = "";
-
-                  let status = "untested";
-                  if (gameData && typeof gameData.playable !== "undefined") {
-                    if (gameData.playable === 1) status = "playable";
-                    else if (gameData.playable === 0) status = "unplayable";
-                    else if (gameData.playable === 2) status = "needs_fixes";
-                  }
-
-                  if (status === "untested" && hasFixes) {
-                    status = "needs_fixes";
-                  }
-
-                  if (status !== "untested") {
-                    const pill = document.createElement("span");
-                    pill.className = "luatools-pill";
-                    if (status === "playable") {
-                      pill.classList.add("green");
-                      pill.textContent = t("gameStatus.playable", "Playable");
-                    } else if (status === "unplayable") {
-                      pill.classList.add("red");
-                      pill.textContent = t(
-                        "gameStatus.unplayable",
-                        "Unplayable",
-                      );
-                    } else if (status === "needs_fixes") {
-                      pill.classList.add("yellow");
-                      pill.textContent = t(
-                        "gameStatus.needsFixes",
-                        "Needs fixes",
-                      );
-                    }
-                    pillsContainer.appendChild(pill);
-                  }
-
-                  // reset button state
-                  const btn =
-                    steamdbContainer.querySelector(".luatools-button");
-                  if (btn) {
-                    btn.style.opacity = "";
-                    btn.style.pointerEvents = "";
-                    btn.style.cursor = "";
-                    const span = btn.querySelector("span");
-                    if (span && span.textContent === "Unplayable") {
-                      span.textContent = lt("Add via LuaTools");
-                    }
-                  }
-
-                  if (showDenuvoPill) {
-                    const pill = document.createElement("span");
-                    pill.className = "luatools-pill orange";
-                    pill.textContent = t("gameStatus.denuvo", "Denuvo");
-                    pillsContainer.appendChild(pill);
-                  }
-                });
-              });
-            }
-          }
-        }
-      } catch (e) {
-        /* ignore */
-      }
+      updateStatusPills(steamdbContainer);
+      registerGamepadFocus(steamdbContainer);
     } else {
       ensureStandaloneDowngradeButton();
       if (!logState.missingOnce) {
@@ -9256,14 +10035,14 @@
           } catch (_) {}
 
           // Now translations are ready — insert the button in the correct language
-          addLuaToolsButton();
+          addLuaToolsButton(true);
         })
         .catch(function (_) {
           // Settings failed, still insert button (English fallback)
-          addLuaToolsButton();
+          addLuaToolsButton(true);
         });
     } catch (_) {
-      addLuaToolsButton();
+      addLuaToolsButton(true);
     }
 
     // Show gamepad hint if connected (only in Big Picture mode)
@@ -9309,17 +10088,19 @@
                                 100% { opacity: 0; transform: translateY(10px); }\
                             }\
                         ";
-            document.head.appendChild(style);
+            appendToStyleRoot(style);
           }
 
-          document.body.appendChild(hint);
+          if (document.body) {
+            document.body.appendChild(hint);
 
-          // Auto-remove after animation
-          setTimeout(function () {
-            if (hint && hint.parentElement) {
-              hint.remove();
-            }
-          }, 3000);
+            // Auto-remove after animation
+            setTimeout(function () {
+              if (hint && hint.parentElement) {
+                hint.remove();
+              }
+            }, 3000);
+          }
         }
       }
     }, 500);
@@ -9332,26 +10113,28 @@
       ) {
         Millennium.callServerMethod("luatools", "GetInitApisMessage", {
           contentScriptQuery: "",
-        }).then(function (res) {
-          try {
-            const payload = typeof res === "string" ? JSON.parse(res) : res;
-            if (payload && payload.message) {
-              const msg = String(payload.message);
-              // Check if this is an update message (contains "update" or "restart")
-              const isUpdateMsg =
-                msg.toLowerCase().includes("update") ||
-                msg.toLowerCase().includes("restart");
+        })
+          .then(function (res) {
+            try {
+              const payload = typeof res === "string" ? JSON.parse(res) : res;
+              if (payload && payload.message) {
+                const msg = String(payload.message);
+                // Check if this is an update message (contains "update" or "restart")
+                const isUpdateMsg =
+                  msg.toLowerCase().includes("update") ||
+                  msg.toLowerCase().includes("restart");
 
-              if (isUpdateMsg) {
-                // For update messages, use confirm dialog with OK (restart) and Cancel options
-                askRestartConfirmation();
-              } else {
-                // For non-update messages, use regular alert
-                ShowLuaToolsAlert("LuaTools", msg);
+                if (isUpdateMsg) {
+                  // For update messages, use confirm dialog with OK (restart) and Cancel options
+                  askRestartConfirmation();
+                } else {
+                  // For non-update messages, use regular alert
+                  ShowLuaToolsAlert("LuaTools", msg);
+                }
               }
-            }
-          } catch (_) {}
-        });
+            } catch (_) {}
+          })
+          .catch(function () {});
         // Also show loaded apps list if present (only once per session, store page only)
         try {
           if (window.location.hostname === "store.steampowered.com") {
@@ -9359,19 +10142,21 @@
               sessionStorage.setItem("LuaToolsLoadedAppsGate", "1");
               Millennium.callServerMethod("luatools", "ReadLoadedApps", {
                 contentScriptQuery: "",
-              }).then(function (res) {
-                try {
-                  const payload =
-                    typeof res === "string" ? JSON.parse(res) : res;
-                  const apps =
-                    payload && payload.success && Array.isArray(payload.apps)
-                      ? payload.apps
-                      : [];
-                  if (apps.length > 0) {
-                    showLoadedAppsPopup(apps);
-                  }
-                } catch (_) {}
-              });
+              })
+                .then(function (res) {
+                  try {
+                    const payload =
+                      typeof res === "string" ? JSON.parse(res) : res;
+                    const apps =
+                      payload && payload.success && Array.isArray(payload.apps)
+                        ? payload.apps
+                        : [];
+                    if (apps.length > 0) {
+                      showLoadedAppsPopup(apps);
+                    }
+                  } catch (_) {}
+                })
+                .catch(function () {});
             }
           }
         } catch (_) {}
@@ -9398,14 +10183,7 @@
         evt.stopPropagation(); // Stop propagation to avoid conflicts
         backendLog("LuaTools delegated click");
         try {
-          const match =
-            window.location.href.match(
-              /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
-            ) ||
-            window.location.href.match(
-              /https:\/\/steamcommunity\.com\/app\/(\d+)/,
-            );
-          const appid = match ? parseInt(match[1], 10) : NaN;
+          const appid = getStoreAppId();
           if (
             !isNaN(appid) &&
             typeof Millennium !== "undefined" &&
@@ -9418,6 +10196,38 @@
               return;
             }
 
+            const markAddModalTerminal = function (targetOverlay, message) {
+              stopAddPolling();
+              runState.inProgress = false;
+              runState.appid = null;
+              if (!targetOverlay || !targetOverlay.isConnected) return;
+              const statusEl = targetOverlay.querySelector(".luatools-status");
+              if (statusEl && typeof message === "string") {
+                statusEl.textContent = message;
+              }
+              const progressWrap = targetOverlay.querySelector(
+                ".luatools-progress-wrap",
+              );
+              if (progressWrap) progressWrap.style.display = "none";
+              const progressInfo = targetOverlay.querySelector(
+                ".luatools-progress-info",
+              );
+              if (progressInfo) progressInfo.style.display = "none";
+              const cancelBtn = targetOverlay.querySelector(
+                ".luatools-cancel-btn",
+              );
+              if (cancelBtn) cancelBtn.style.display = "none";
+              const hideBtn = targetOverlay.querySelector(".luatools-hide-btn");
+              if (hideBtn) {
+                hideBtn.style.display = "flex";
+                hideBtn.innerHTML = "<span>" + lt("Close") + "</span>";
+                hideBtn.classList.add("Focusable");
+                hideBtn.tabIndex = 0;
+                hideBtn.setAttribute("data-lt-close", "1");
+              }
+              if (window.GamepadNav) window.GamepadNav.scanElements();
+            };
+
             // Helper that continues with the multi-API check flow
             const continueWithAdd = function () {
               // Open the loading popup first to show "Searching..."
@@ -9425,9 +10235,6 @@
               const overlay = document.querySelector(".luatools-overlay");
               const status = overlay
                 ? overlay.querySelector(".luatools-status")
-                : null;
-              const apiList = overlay
-                ? overlay.querySelector(".luatools-api-list")
                 : null;
 
               if (status)
@@ -9438,24 +10245,29 @@
                 contentScriptQuery: "",
               })
                 .then(function (res) {
+                  const activeOverlay = document.querySelector(".luatools-overlay");
+                  if (!activeOverlay) {
+                    runState.inProgress = false;
+                    runState.appid = null;
+                    return;
+                  }
+                  const activeStatus =
+                    activeOverlay.querySelector(".luatools-status");
                   try {
                     const payload =
                       typeof res === "string" ? JSON.parse(res) : res;
                     if (!payload || !payload.success) {
-                      throw new Error(payload.error || "Check failed");
+                      throw new Error((payload && payload.error) || "Check failed");
                     }
 
                     const results = payload.results || [];
                     const available = results.filter((r) => r.available);
 
                     if (available.length === 0) {
-                      const msg = lt("Game not found on any available API.");
-                      if (status) status.textContent = msg;
-                      const hideBtn = overlay
-                        ? overlay.querySelector(".luatools-hide-btn")
-                        : null;
-                      if (hideBtn)
-                        hideBtn.innerHTML = "<span>" + lt("Close") + "</span>";
+                      markAddModalTerminal(
+                        activeOverlay,
+                        lt("Game not found on any available API."),
+                      );
                       return;
                     }
 
@@ -9490,15 +10302,22 @@
                     }
                   } catch (err) {
                     backendLog("LuaTools: CheckApisForApp error: " + err);
-                    if (status)
-                      status.textContent = lt("Error: {error}").replace(
-                        "{error}",
-                        err.message,
-                      );
+                    const errText = lt("Error: {error}").replace(
+                      "{error}",
+                      (err && err.message) || String(err || "Check failed"),
+                    );
+                    if (activeStatus) activeStatus.textContent = errText;
+                    markAddModalTerminal(activeOverlay, errText);
                   }
                 })
                 .catch(function (err) {
                   backendLog("LuaTools: CheckApisForApp promise error: " + err);
+                  const activeOverlay = document.querySelector(".luatools-overlay");
+                  const errText = lt("Error: {error}").replace(
+                    "{error}",
+                    (err && err.message) || String(err || "Check failed"),
+                  );
+                  markAddModalTerminal(activeOverlay, errText);
                 });
             };
 
@@ -9519,8 +10338,11 @@
                 const overlay = document.querySelector(".luatools-overlay");
                 if (overlay) {
                   // Reset for progress
+                  const titleEl = overlay.querySelector(".luatools-title");
+                  if (titleEl) titleEl.textContent = getDisplayBrand();
                   const status = overlay.querySelector(".luatools-status");
                   if (status) {
+                    status.style.display = "";
                     if (index > 0) {
                       status.textContent = lt(
                         "Failed on {previous}. Trying {current}...",
@@ -9542,21 +10364,30 @@
                   const cancelBtn = overlay.querySelector(
                     ".luatools-cancel-btn",
                   );
-                  if (cancelBtn) cancelBtn.style.display = "flex";
+                  if (cancelBtn) {
+                    if (cancelBtn._ltCancelOperation) {
+                      cancelBtn.onclick = cancelBtn._ltCancelOperation;
+                    }
+                    cancelBtn.className =
+                      "luatools-btn luatools-cancel-btn Focusable";
+                    cancelBtn.tabIndex = 0;
+                    cancelBtn.removeAttribute("data-lt-close");
+                    cancelBtn.style.display = "flex";
+                    cancelBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
+                  }
+                  const hideBtn = overlay.querySelector(".luatools-hide-btn");
+                  if (hideBtn) {
+                    hideBtn.className =
+                      "luatools-btn luatools-hide-btn Focusable";
+                    hideBtn.tabIndex = 0;
+                    hideBtn.setAttribute("data-lt-close", "1");
+                    hideBtn.style.display = "flex";
+                    hideBtn.innerHTML = `<span>${lt("Hide")}</span>`;
+                  }
+                  if (window.GamepadNav) window.GamepadNav.scanElements();
                 } else {
                   showTestPopup();
                 }
-
-                Millennium.callServerMethod(
-                  "luatools",
-                  "StartAddViaLuaToolsFromUrl",
-                  {
-                    appid,
-                    url,
-                    apiName,
-                    contentScriptQuery: "",
-                  },
-                );
 
                 const onFailedCallback = function (errMsg) {
                   if (index + 1 < availableSources.length) {
@@ -9569,12 +10400,56 @@
                         availableSources[index + 1].name,
                     );
                     setTimeout(function () {
+                      if (!document.querySelector(".luatools-overlay")) return;
                       startDirectDownload(appid, availableSources, index + 1);
                     }, 1500);
                   }
                 };
 
                 startPolling(appid, onFailedCallback);
+
+                Promise.resolve(
+                  Millennium.callServerMethod(
+                    "luatools",
+                    "StartAddViaLuaToolsFromUrl",
+                    {
+                      appid,
+                      url,
+                      apiName,
+                      contentScriptQuery: "",
+                    },
+                  ),
+                )
+                  .then(function (startRes) {
+                    const payload =
+                      typeof startRes === "string"
+                        ? JSON.parse(startRes)
+                        : startRes;
+                    if (!payload || payload.success !== true) {
+                      const errMsg =
+                        (payload && payload.error) ||
+                        lt("Failed to start download");
+                      const errCode =
+                        payload && typeof payload.errorCode === "string"
+                          ? payload.errorCode
+                          : "";
+                      const activeOverlay =
+                        document.querySelector(".luatools-overlay");
+                      markAddModalTerminal(activeOverlay, errMsg);
+                      if (!errCode.startsWith("license_")) {
+                        onFailedCallback(errMsg);
+                      }
+                    }
+                  })
+                  .catch(function (err) {
+                    const errMsg =
+                      (err && err.message) ||
+                      String(err || lt("Failed to start download"));
+                    const activeOverlay =
+                      document.querySelector(".luatools-overlay");
+                    markAddModalTerminal(activeOverlay, errMsg);
+                    onFailedCallback(errMsg);
+                  });
               };
 
               if (apiName && apiName.toLowerCase().includes("morrenus")) {
@@ -9639,7 +10514,9 @@
                           },
                           null,
                         );
+                        stopAddPolling();
                         runState.inProgress = false;
+                        runState.appid = null;
                       } else if (
                         res &&
                         typeof res.detail === "string" &&
@@ -9655,7 +10532,9 @@
                           },
                           null,
                         );
+                        stopAddPolling();
                         runState.inProgress = false;
+                        runState.appid = null;
                       } else if (
                         res &&
                         typeof res.daily_usage !== "undefined" &&
@@ -9672,7 +10551,9 @@
                           },
                           null,
                         );
+                        stopAddPolling();
                         runState.inProgress = false;
+                        runState.appid = null;
                       } else {
                         performDownload();
                       }
@@ -9712,7 +10593,8 @@
                 available.forEach((source) => {
                   const btn = document.createElement("a");
                   btn.href = "#";
-                  btn.className = "luatools-btn focusable";
+                  btn.className = "luatools-btn Focusable focusable";
+                  btn.tabIndex = 0;
                   btn.style.cssText = `display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;flex:1;min-width:80px;padding:12px 8px;background:rgba(${colors.rgbString},0.06);border:1px solid ${colors.borderRgba};border-radius:12px;text-decoration:none;transition:all 0.2s ease;text-align:center;`;
 
                   const srcIcon = document.createElement("i");
@@ -9755,10 +10637,20 @@
               const hideBtn = overlay.querySelector(".luatools-hide-btn");
 
               if (cancelBtn) {
+                if (!cancelBtn._ltCancelOperation) {
+                  cancelBtn._ltCancelOperation = cancelBtn.onclick;
+                }
+                cancelBtn.className =
+                  "luatools-btn luatools-cancel-btn Focusable";
+                cancelBtn.tabIndex = 0;
+                cancelBtn.setAttribute("data-lt-close", "1");
                 cancelBtn.style.display = "flex";
                 cancelBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
                 cancelBtn.onclick = function (e) {
                   e.preventDefault();
+                  stopAddPolling();
+                  runState.inProgress = false;
+                  runState.appid = null;
                   overlay.remove(); // Close modal immediately
                 };
               }
@@ -9786,25 +10678,29 @@
               showDlcWarning(appid, id, name);
             } else {
               // Not a dlc (or failed) ? Then continue normally
-              return fetchGamesDatabase().then(function (db) {
-                try {
-                  const gameData = db?.[String(appid)] ?? null;
-                  if (gameData?.playable === 0) {
-                    // warning modal
-                    showLuaToolsPlayableWarning(
-                      "This game may not work, support for it wont be given in our discord",
-                      function () {
-                        continueWithAdd();
-                      },
-                      function () {},
-                    );
-                  } else {
+              return fetchGamesDatabase()
+                .then(function (db) {
+                  try {
+                    const gameData = db?.[String(appid)] ?? null;
+                    if (gameData?.playable === 0) {
+                      // warning modal
+                      showLuaToolsPlayableWarning(
+                        "This game may not work, support for it wont be given in our discord",
+                        function () {
+                          continueWithAdd();
+                        },
+                        function () {},
+                      );
+                    } else {
+                      continueWithAdd();
+                    }
+                  } catch (_) {
                     continueWithAdd();
                   }
-                } catch (_) {
+                })
+                .catch(function () {
                   continueWithAdd();
-                }
-              });
+                });
             }
           }
         } catch (_) {}
@@ -9815,50 +10711,55 @@
 
   // Poll backend for progress and update progress bar and text
   function startPolling(appid, onFailedCallback) {
+    stopAddPolling();
     let done = false;
     let lastCheckedApi = null;
     let successfulApi = null; // Track which API successfully found the file
     let completionHandled = false;
     const timer = setInterval(() => {
-      if (done) {
+      if (done || runState.pollTimer !== timer) {
         clearInterval(timer);
         return;
       }
       try {
-        Millennium.callServerMethod("luatools", "GetAddViaLuaToolsStatus", {
-          appid,
-          contentScriptQuery: "",
-        }).then(function (res) {
-          try {
-            const payload = typeof res === "string" ? JSON.parse(res) : res;
-            const st = payload && payload.state ? payload.state : {};
+        Promise.resolve(
+          Millennium.callServerMethod("luatools", "GetAddViaLuaToolsStatus", {
+            appid,
+            contentScriptQuery: "",
+          }),
+        )
+          .then(function (res) {
+            try {
+              if (done || runState.pollTimer !== timer) {
+                clearInterval(timer);
+                return;
+              }
+              const overlay = document.querySelector(".luatools-overlay");
+              if (!overlay) {
+                done = true;
+                stopAddPolling();
+                clearInterval(timer);
+                runState.inProgress = false;
+                runState.appid = null;
+                return;
+              }
 
-            // Try to find overlay (may or may not be visible)
-            const overlay = document.querySelector(".luatools-overlay");
-            const title = overlay
-              ? overlay.querySelector(".luatools-title")
-              : null;
-            const status = overlay
-              ? overlay.querySelector(".luatools-status")
-              : null;
-            const wrap = overlay
-              ? overlay.querySelector(".luatools-progress-wrap")
-              : null;
-            const progressInfo = overlay
-              ? overlay.querySelector(".luatools-progress-info")
-              : null;
-            const percent = overlay
-              ? overlay.querySelector(".luatools-percent")
-              : null;
-            const downloadSize = overlay
-              ? overlay.querySelector(".luatools-download-size")
-              : null;
-            const bar = overlay
-              ? overlay.querySelector(".luatools-progress-bar")
-              : null;
+              const payload = typeof res === "string" ? JSON.parse(res) : res;
+              const st = payload && payload.state ? payload.state : {};
 
-            // Update individual API status in the list
-            if (overlay) {
+              const title = overlay.querySelector(".luatools-title");
+              const status = overlay.querySelector(".luatools-status");
+              const wrap = overlay.querySelector(".luatools-progress-wrap");
+              const progressInfo = overlay.querySelector(
+                ".luatools-progress-info",
+              );
+              const percent = overlay.querySelector(".luatools-percent");
+              const downloadSize = overlay.querySelector(
+                ".luatools-download-size",
+              );
+              const bar = overlay.querySelector(".luatools-progress-bar");
+
+              // Update individual API status in the list
               const colors = getThemeColors();
               const apiItems = overlay.querySelectorAll(".luatools-api-item");
 
@@ -9982,128 +10883,129 @@
                   }
                 });
               }
-            }
 
-            // Update UI if overlay is present
-            if (st.status === "checking" && st.currentApi && title) {
-              title.textContent = lt("LuaTools · {api}").replace(
-                "{api}",
-                st.currentApi,
-              );
-            } else if (
-              (st.status === "downloading" ||
-                st.status === "processing" ||
-                st.status === "installing") &&
-              title
-            ) {
-              title.textContent = t("common.appName", "LuaTools");
-            }
-
-            if (status) {
-              const spinner =
-                '<i class="fa-solid fa-spinner" style="font-size:14px;animation: spin 1.5s linear infinite;margin-right:8px;"></i>';
-              const dlIcon =
-                '<i class="fa-solid fa-cloud-arrow-down" style="font-size:14px;animation: bounce 2s infinite;margin-right:8px;"></i>';
-              const gearIcon =
-                '<i class="fa-solid fa-gear" style="font-size:14px;animation: spin 3s linear infinite;margin-right:8px;"></i>';
-
-              if (st.status === "checking")
-                status.innerHTML =
-                  spinner + "<span>" + lt("Checking availability…") + "</span>";
-              if (st.status === "downloading")
-                status.innerHTML =
-                  dlIcon + "<span>" + lt("Downloading…") + "</span>";
-              if (st.status === "processing")
-                status.innerHTML =
-                  gearIcon + "<span>" + lt("Processing package…") + "</span>";
-              if (st.status === "installing")
-                status.innerHTML =
-                  gearIcon + "<span>" + lt("Installing…") + "</span>";
-              if (st.status === "checking content")
-                status.innerHTML =
-                  spinner + "<span>" + lt("Checking content…") + "</span>";
-              if (st.status === "failed")
-                status.innerHTML =
-                  '<i class="fa-solid fa-circle-xmark" style="color:#ff5c5c;font-size:14px;margin-right:8px;"></i><span>' +
-                  lt("Failed") +
-                  "</span>";
-            }
-            if (
-              ["downloading", "processing", "installing"].includes(st.status)
-            ) {
-              // reveal progress UI (if overlay visible)
-              if (wrap && wrap.style.display === "none")
-                wrap.style.display = "block";
-              if (progressInfo && progressInfo.style.display === "none") {
-                progressInfo.style.display = "flex";
-                progressInfo.style.justifyContent = "space-between";
+              // Update UI if overlay is present
+              if (st.status === "checking" && st.currentApi && title) {
+                title.textContent = lt("LuaTools · {api}").replace(
+                  "{api}",
+                  st.currentApi,
+                );
+              } else if (
+                (st.status === "downloading" ||
+                  st.status === "processing" ||
+                  st.status === "installing") &&
+                title
+              ) {
+                title.textContent = t("common.appName", "LuaTools");
               }
 
-              const total = st.totalBytes || 0;
-              const read = st.bytesRead || 0;
-              let pct =
-                total > 0 ? Math.floor((read / total) * 100) : read ? 1 : 0;
-              if (pct > 100) pct = 100;
-              if (pct < 0) pct = 0;
+              if (status) {
+                const spinner =
+                  '<i class="fa-solid fa-spinner" style="font-size:14px;animation: spin 1.5s linear infinite;margin-right:8px;"></i>';
+                const dlIcon =
+                  '<i class="fa-solid fa-cloud-arrow-down" style="font-size:14px;animation: bounce 2s infinite;margin-right:8px;"></i>';
+                const gearIcon =
+                  '<i class="fa-solid fa-gear" style="font-size:14px;animation: spin 3s linear infinite;margin-right:8px;"></i>';
 
-              // Update bar and percentage
-              if (bar) bar.style.width = pct + "%";
-              if (percent) percent.textContent = pct + "%";
-
-              // Format file sizes (only if we have size data)
-              if (downloadSize) {
-                if (total > 0) {
-                  const formatBytes = (bytes) => {
-                    if (bytes === 0) return "0 B";
-                    const k = 1024;
-                    const sizes = ["B", "KB", "MB", "GB"];
-                    const i = Math.floor(Math.log(bytes) / Math.log(k));
-                    return (
-                      Math.round((bytes / Math.pow(k, i)) * 100) / 100 +
-                      " " +
-                      sizes[i]
-                    );
-                  };
-                  downloadSize.textContent =
-                    formatBytes(read) + " / " + formatBytes(total);
-                } else {
-                  downloadSize.textContent = "";
+                if (st.status === "checking")
+                  status.innerHTML =
+                    spinner +
+                    "<span>" +
+                    lt("Checking availability…") +
+                    "</span>";
+                if (st.status === "downloading")
+                  status.innerHTML =
+                    dlIcon + "<span>" + lt("Downloading…") + "</span>";
+                if (st.status === "processing")
+                  status.innerHTML =
+                    gearIcon + "<span>" + lt("Processing package…") + "</span>";
+                if (st.status === "installing")
+                  status.innerHTML =
+                    gearIcon + "<span>" + lt("Installing…") + "</span>";
+                if (st.status === "checking content")
+                  status.innerHTML =
+                    spinner + "<span>" + lt("Checking content…") + "</span>";
+                if (st.status === "failed")
+                  status.innerHTML =
+                    '<i class="fa-solid fa-circle-xmark" style="color:#ff5c5c;font-size:14px;margin-right:8px;"></i><span>' +
+                    lt("Failed") +
+                    "</span>";
+                if (st.status === "cancelled")
+                  status.innerHTML =
+                    '<i class="fa-solid fa-ban" style="color:#ff5c5c;font-size:14px;margin-right:8px;"></i><span>' +
+                    lt("Cancelled") +
+                    "</span>";
+              }
+              if (
+                ["downloading", "processing", "installing"].includes(st.status)
+              ) {
+                // reveal progress UI (if overlay visible)
+                if (wrap && wrap.style.display === "none")
+                  wrap.style.display = "block";
+                if (progressInfo && progressInfo.style.display === "none") {
+                  progressInfo.style.display = "flex";
+                  progressInfo.style.justifyContent = "space-between";
                 }
+
+                const total = st.totalBytes || 0;
+                const read = st.bytesRead || 0;
+                let pct =
+                  total > 0 ? Math.floor((read / total) * 100) : read ? 1 : 0;
+                if (pct > 100) pct = 100;
+                if (pct < 0) pct = 0;
+
+                // Update bar and percentage
+                if (bar) bar.style.width = pct + "%";
+                if (percent) percent.textContent = pct + "%";
+
+                // Format file sizes (only if we have size data)
+                if (downloadSize) {
+                  if (total > 0) {
+                    const formatBytes = (bytes) => {
+                      if (bytes === 0) return "0 B";
+                      const k = 1024;
+                      const sizes = ["B", "KB", "MB", "GB"];
+                      const i = Math.floor(Math.log(bytes) / Math.log(k));
+                      return (
+                        Math.round((bytes / Math.pow(k, i)) * 100) / 100 +
+                        " " +
+                        sizes[i]
+                      );
+                    };
+                    downloadSize.textContent =
+                      formatBytes(read) + " / " + formatBytes(total);
+                  } else {
+                    downloadSize.textContent = "";
+                  }
+                }
+                // Show Cancel button during download
+                const cancelBtn = overlay.querySelector(".luatools-cancel-btn");
+                if (cancelBtn && st.status === "downloading")
+                  cancelBtn.style.display = "";
               }
-              // Show Cancel button during download
-              const cancelBtn = overlay
-                ? overlay.querySelector(".luatools-cancel-btn")
-                : null;
-              if (cancelBtn && st.status === "downloading")
-                cancelBtn.style.display = "";
-            }
 
-            if (["checking content", "done"].includes(st.status)) {
-              // Update popup if visible
-              if (title) title.textContent = t("common.appName", "LuaTools");
-              if (bar) bar.style.width = "100%";
-              if (percent) percent.textContent = "100%";
+              if (["checking content", "done"].includes(st.status)) {
+                // Update popup if visible
+                if (title) title.textContent = t("common.appName", "LuaTools");
+                if (bar) bar.style.width = "100%";
+                if (percent) percent.textContent = "100%";
 
-              // hide progress visuals after a short beat
-              if (wrap || progressInfo) {
-                setTimeout(function () {
-                  if (wrap) wrap.style.display = "none";
-                  if (progressInfo) progressInfo.style.display = "none";
-                }, 300);
+                // hide progress visuals after a short beat
+                if (wrap || progressInfo) {
+                  setTimeout(function () {
+                    if (wrap) wrap.style.display = "none";
+                    if (progressInfo) progressInfo.style.display = "none";
+                  }, 300);
+                }
+
+                // Hide Cancel button
+                const cancelBtn = overlay.querySelector(".luatools-cancel-btn");
+                if (cancelBtn) cancelBtn.style.display = "none";
               }
 
-              // Hide Cancel button
-              const cancelBtn = overlay
-                ? overlay.querySelector(".luatools-cancel-btn")
-                : null;
-              if (cancelBtn) cancelBtn.style.display = "none";
-            }
-
-            if (st.status === "done") {
-              if (completionHandled) return;
-              completionHandled = true;
-              // Update popup if visible
-              if (overlay) {
+              if (st.status === "done") {
+                if (completionHandled) return;
+                completionHandled = true;
                 const doneColors = getThemeColors();
                 // Hide API list for clean look
                 const apiList = overlay.querySelector(".luatools-api-list");
@@ -10179,17 +11081,19 @@
                         link.addEventListener("click", function (e) {
                           e.preventDefault();
                           try {
-                            Millennium.callServerMethod(
-                              "luatools",
-                              "OpenExternalUrl",
-                              {
-                                url:
-                                  "https://steamdb.info/app/" +
-                                  link.dataset.dlcId +
-                                  "/",
-                                contentScriptQuery: "",
-                              },
-                            );
+                            Promise.resolve(
+                              Millennium.callServerMethod(
+                                "luatools",
+                                "OpenExternalUrl",
+                                {
+                                  url:
+                                    "https://steamdb.info/app/" +
+                                    link.dataset.dlcId +
+                                    "/",
+                                  contentScriptQuery: "",
+                                },
+                              ),
+                            ).catch(function () {});
                           } catch (_) {}
                         });
                       });
@@ -10199,7 +11103,10 @@
                 // Update Hide button to styled Close
                 const hideBtn = overlay.querySelector(".luatools-hide-btn");
                 if (hideBtn) {
-                  hideBtn.className = "luatools-btn primary luatools-hide-btn";
+                  hideBtn.className =
+                    "luatools-btn primary luatools-hide-btn Focusable";
+                  hideBtn.tabIndex = 0;
+                  hideBtn.setAttribute("data-lt-close", "1");
                   hideBtn.style.cssText =
                     "min-width:140px;display:flex;align-items:center;justify-content:center;text-align:center;";
                   hideBtn.innerHTML =
@@ -10207,102 +11114,133 @@
                     lt("Close") +
                     "</span>";
                 }
+                if (window.GamepadNav) window.GamepadNav.scanElements();
+                done = true;
+                stopAddPolling();
+                clearInterval(timer);
+                runState.inProgress = false;
+                runState.appid = null;
+                window.__LuaToolsGameAdded = true;
+                // Remove button since game is added
+                const btnEl = document.querySelector(".luatools-button");
+                if (btnEl && btnEl.parentElement) {
+                  btnEl.parentElement.removeChild(btnEl);
+                }
+                // Steam may take a moment to notice the new stplug-in entry. The
+                // SharedJS bridge waits for the app to appear, opens its Library
+                // page, then invokes Steam's native install-location wizard.
+                setTimeout(function () {
+                  if (overlay && overlay.parentElement) overlay.remove();
+                  openSteamInstallDialog(appid);
+                }, 450);
               }
-              done = true;
-              clearInterval(timer);
-              runState.inProgress = false;
-              runState.appid = null;
-              // Remove button since game is added (works even if popup is hidden)
-              const btnEl = document.querySelector(".luatools-button");
-              if (btnEl && btnEl.parentElement) {
-                btnEl.parentElement.removeChild(btnEl);
-              }
-              // Steam may take a moment to notice the new stplug-in entry. The
-              // SharedJS bridge waits for the app to appear, opens its Library
-              // page, then invokes Steam's native install-location wizard.
-              setTimeout(function () {
-                if (overlay && overlay.parentElement) overlay.remove();
-                openSteamInstallDialog(appid);
-              }, 450);
-            }
-            if (st.status === "failed") {
-              // Mark all APIs as not found when failed (unless they have error status)
-              if (overlay && !successfulApi) {
-                const colors = getThemeColors();
-                const apiItems = overlay.querySelectorAll(".luatools-api-item");
-                apiItems.forEach((item) => {
-                  const apiName = item.getAttribute("data-api-name");
-                  const apiStatus = item.querySelector(".luatools-api-status");
-                  if (!apiStatus) return;
+              if (st.status === "failed") {
+                // Mark all APIs as not found when failed (unless they have error status)
+                if (!successfulApi) {
+                  apiItems.forEach((item) => {
+                    const apiName = item.getAttribute("data-api-name");
+                    const apiStatus = item.querySelector(".luatools-api-status");
+                    if (!apiStatus) return;
 
-                  // Skip if this API already has an error status
-                  if (st.apiErrors && st.apiErrors[apiName]) {
-                    const apiError = st.apiErrors[apiName];
-                    item.style.background = `rgba(255, 0, 0, 0.15)`;
-                    item.style.borderColor = "#ff5c5c";
-                    if (apiError.type === "timeout") {
-                      apiStatus.innerHTML = `<span style="color:#ff5c5c;">${lt("Error, Timed Out")}</span><i class="fa-solid fa-clock" style="color:#ff5c5c;"></i>`;
-                    } else if (apiError.type === "error") {
-                      const code = apiError.code ? String(apiError.code) : "";
-                      apiStatus.innerHTML = `<span style="color:#ff5c5c;">${lt("Error, Code: {code}").replace("{code}", code)}</span><i class="fa-solid fa-exclamation-triangle" style="color:#ff5c5c;"></i>`;
+                    // Skip if this API already has an error status
+                    if (st.apiErrors && st.apiErrors[apiName]) {
+                      const apiError = st.apiErrors[apiName];
+                      item.style.background = `rgba(255, 0, 0, 0.15)`;
+                      item.style.borderColor = "#ff5c5c";
+                      if (apiError.type === "timeout") {
+                        apiStatus.innerHTML = `<span style="color:#ff5c5c;">${lt("Error, Timed Out")}</span><i class="fa-solid fa-clock" style="color:#ff5c5c;"></i>`;
+                      } else if (apiError.type === "error") {
+                        const code = apiError.code ? String(apiError.code) : "";
+                        apiStatus.innerHTML = `<span style="color:#ff5c5c;">${lt("Error, Code: {code}").replace("{code}", code)}</span><i class="fa-solid fa-exclamation-triangle" style="color:#ff5c5c;"></i>`;
+                      }
+                      return;
                     }
-                    return;
-                  }
 
-                  // Check if this API is still in "Waiting..." or "Checking..." state
-                  const statusText = apiStatus.textContent || "";
-                  if (
-                    statusText.includes("Waiting") ||
-                    statusText.includes("Esperando") ||
-                    statusText.includes("Checking") ||
-                    statusText.includes("Verificando")
-                  ) {
-                    item.style.background = `rgba(0,0,0,0.2)`;
-                    item.style.borderColor = colors.borderRgba;
-                    apiStatus.innerHTML = `<span style="color:${colors.textSecondary};">${lt("Not found")}</span><i class="fa-solid fa-xmark" style="color:${colors.textSecondary};"></i>`;
-                  }
-                });
-              }
+                    // Check if this API is still in "Waiting..." or "Checking..." state
+                    const statusText = apiStatus.textContent || "";
+                    if (
+                      statusText.includes("Waiting") ||
+                      statusText.includes("Esperando") ||
+                      statusText.includes("Checking") ||
+                      statusText.includes("Verificando")
+                    ) {
+                      item.style.background = `rgba(0,0,0,0.2)`;
+                      item.style.borderColor = colors.borderRgba;
+                      apiStatus.innerHTML = `<span style="color:${colors.textSecondary};">${lt("Not found")}</span><i class="fa-solid fa-xmark" style="color:${colors.textSecondary};"></i>`;
+                    }
+                  });
+                }
 
-              // show error in the popup if visible
-              if (status)
-                status.textContent = lt("Failed: {error}").replace(
-                  "{error}",
-                  st.error || lt("Unknown error"),
-                );
-              // Hide Cancel button and update Hide to Close
-              const cancelBtn = overlay
-                ? overlay.querySelector(".luatools-cancel-btn")
-                : null;
-              if (cancelBtn) cancelBtn.style.display = "none";
-              const hideBtn = overlay
-                ? overlay.querySelector(".luatools-hide-btn")
-                : null;
-              if (hideBtn) {
-                hideBtn.style.display = "flex";
-                hideBtn.className = "luatools-btn primary luatools-hide-btn";
-                hideBtn.innerHTML =
-                  '<i class="fa-solid fa-xmark" style="margin-right:6px;"></i><span>' +
-                  lt("Close") +
-                  "</span>";
-              }
-              if (wrap) wrap.style.display = "none";
-              if (progressInfo) progressInfo.style.display = "none";
-              done = true;
-              clearInterval(timer);
-              runState.inProgress = false;
-              runState.appid = null;
+                // show error in the popup if visible
+                if (status)
+                  status.textContent = lt("Failed: {error}").replace(
+                    "{error}",
+                    st.error || lt("Unknown error"),
+                  );
+                // Hide Cancel button and update Hide to Close
+                const cancelBtn = overlay.querySelector(".luatools-cancel-btn");
+                if (cancelBtn) cancelBtn.style.display = "none";
+                const hideBtn = overlay.querySelector(".luatools-hide-btn");
+                if (hideBtn) {
+                  hideBtn.style.display = "flex";
+                  hideBtn.className =
+                    "luatools-btn primary luatools-hide-btn Focusable";
+                  hideBtn.tabIndex = 0;
+                  hideBtn.setAttribute("data-lt-close", "1");
+                  hideBtn.innerHTML =
+                    '<i class="fa-solid fa-xmark" style="margin-right:6px;"></i><span>' +
+                    lt("Close") +
+                    "</span>";
+                }
+                if (wrap) wrap.style.display = "none";
+                if (progressInfo) progressInfo.style.display = "none";
+                if (window.GamepadNav) window.GamepadNav.scanElements();
+                done = true;
+                stopAddPolling();
+                clearInterval(timer);
+                runState.inProgress = false;
+                runState.appid = null;
 
-              if (onFailedCallback) {
-                onFailedCallback(st.error || "Unknown error");
+                if (onFailedCallback) {
+                  onFailedCallback(st.error || "Unknown error");
+                }
               }
-            }
-          } catch (_) {}
-        });
+              if (st.status === "cancelled") {
+                if (status) status.textContent = lt("Cancelled");
+                const cancelBtn = overlay.querySelector(".luatools-cancel-btn");
+                if (cancelBtn) cancelBtn.style.display = "none";
+                const hideBtn = overlay.querySelector(".luatools-hide-btn");
+                if (hideBtn) {
+                  hideBtn.style.display = "flex";
+                  hideBtn.className =
+                    "luatools-btn primary luatools-hide-btn Focusable";
+                  hideBtn.tabIndex = 0;
+                  hideBtn.setAttribute("data-lt-close", "1");
+                  hideBtn.innerHTML =
+                    '<i class="fa-solid fa-xmark" style="margin-right:6px;"></i><span>' +
+                    lt("Close") +
+                    "</span>";
+                }
+                if (wrap) wrap.style.display = "none";
+                if (progressInfo) progressInfo.style.display = "none";
+                if (window.GamepadNav) window.GamepadNav.scanElements();
+                done = true;
+                stopAddPolling();
+                clearInterval(timer);
+                runState.inProgress = false;
+                runState.appid = null;
+              }
+            } catch (_) {}
+          })
+          .catch(function () {});
       } catch (_) {
+        if (runState.pollTimer === timer) stopAddPolling();
         clearInterval(timer);
+        runState.inProgress = false;
+        runState.appid = null;
       }
     }, 300);
+    runState.pollTimer = timer;
   }
 
   // Also try after a delay to catch dynamically loaded content
@@ -10318,6 +11256,7 @@
       lastUrl = currentUrl;
       // URL changed - reset flags and update buttons
       window.__LuaToolsButtonInserted = false;
+      window.__LuaToolsGameAdded = false;
       window.__LuaToolsRestartInserted = false;
       window.__LuaToolsIconInserted = false;
       window.__LuaToolsHeaderInserted = false;
@@ -10329,7 +11268,7 @@
       // after pushState, so guarantee bounded retries after every route change.
       const refreshButtonPlacement = function () {
         updateButtonTranslations();
-        addLuaToolsButton();
+        addLuaToolsButton(true);
       };
       ensureTranslationsLoaded(false)
         .then(refreshButtonPlacement)
@@ -10380,22 +11319,22 @@
   // and apply themes immediately once settings load.
   function bootSettings() {
     if (typeof Millennium === "undefined" || typeof Millennium.callServerMethod !== "function") {
-        setTimeout(bootSettings, 200);
-        return;
+      setTimeout(bootSettings, 200);
+      return;
     }
     loadThemes().then(function() {
-        return fetchSettingsConfig();
+      return fetchSettingsConfig();
     }).then(function() {
-        if (typeof ensureLuaToolsStyles === "function") ensureLuaToolsStyles();
+      if (typeof ensureLuaToolsStyles === "function") ensureLuaToolsStyles();
     }).catch(function(e) {
-        try { backendLog("LuaTools: Boot sequence failed: " + String(e)); } catch(_) {}
+      try { backendLog("LuaTools: Boot sequence failed: " + String(e)); } catch(_) {}
     });
   }
   bootSettings();
 
   // Use MutationObserver to catch dynamically added content
   // Heavily optimized and throttled version to avoid blocking gamepad
-  if (typeof MutationObserver !== "undefined") {
+  if (typeof MutationObserver !== "undefined" && document.documentElement) {
     let mutationTimeout;
     let lastMutationProcessTime = 0;
     const MUTATION_THROTTLE = 1000; // Only process once per second
@@ -10407,49 +11346,47 @@
         return; // Skip if processed recently
       }
 
+      let hasAddedNodes = false;
+      for (let i = 0; i < mutations.length; i++) {
+        if (mutations[i].type === "childList" && mutations[i].addedNodes.length > 0) {
+          hasAddedNodes = true;
+          break;
+        }
+      }
+      if (!hasAddedNodes) return;
+
       // Debounce mutations to avoid blocking the UI
       clearTimeout(mutationTimeout);
       mutationTimeout = setTimeout(function () {
         lastMutationProcessTime = Date.now();
 
-        let shouldUpdate = false;
-        // Quick check: only process first 10 mutations to avoid long loops
-        const mutationsToCheck = Math.min(mutations.length, 10);
+        const hasAppId = !isNaN(getStoreAppId());
+        const gameContainer = hasAppId
+          ? document.querySelector(
+              '.steamdb-buttons, [data-steamdb-buttons], .apphub_OtherSiteInfo, #FeatureTarget_interest-buttons, [id*="interest-buttons"], #FeatureTarget_purchase-options, #gamepadPurchaseOptions, .game_area_purchase_game_wrapper',
+            )
+          : null;
+        const needGameBtn =
+          !!gameContainer &&
+          !window.__LuaToolsGameAdded &&
+          !document.querySelector(".luatools-button");
+        const needResourceRow =
+          !!hasAppId &&
+          !!document.querySelector(".game_area_purchase_game_wrapper") &&
+          !document.querySelector("#luatools-akram-resources");
+        const needHeaderBtn =
+          !document.querySelector(
+            "button.luatools-header-button:not(.luatools-downgrade-library-button)",
+          ) && !!findHeaderSlot();
 
-        for (let i = 0; i < mutationsToCheck; i++) {
-          const mutation = mutations[i];
-          if (mutation.type === "childList" && mutation.addedNodes.length > 0) {
-            // Only check first 3 added nodes to avoid blocking
-            const nodesToCheck = Math.min(mutation.addedNodes.length, 3);
-
-            for (let j = 0; j < nodesToCheck; j++) {
-              const node = mutation.addedNodes[j];
-              if (node.nodeType === 1) {
-                // Element node
-                // Quick class check without querySelector (faster)
-                if (
-                  node.classList &&
-                  (node.classList.contains("steamdb-buttons") ||
-                    node.classList.contains("apphub_OtherSiteInfo") ||
-                    node.id === "queueBtnFollow")
-                ) {
-                  shouldUpdate = true;
-                  break;
-                }
-              }
-            }
-          }
-          if (shouldUpdate) break;
-        }
-
-        if (shouldUpdate) {
+        if (needGameBtn || needResourceRow || needHeaderBtn) {
           updateButtonTranslations();
-          addLuaToolsButton();
+          addLuaToolsButton(true);
         }
       }, 300); // Increased debounce to 300ms
     });
 
-    observer.observe(document.body, {
+    observer.observe(document.documentElement, {
       childList: true,
       subtree: true,
     });
@@ -10464,11 +11401,6 @@
     overlay.style.cssText =
       "position:fixed;inset:0;background:rgba(0,0,0,0.75);backdrop-filter:blur(8px);z-index:99999;display:flex;align-items:center;justify-content:center;animation:fadeIn 0.2s ease-out;";
     overlay.className = "luatools-loadedapps-overlay";
-    overlay.style.cssText =
-      "position:fixed;inset:0;background:rgba(0,0,0,0.75);backdrop-filter:blur(8px);z-index:99999;display:flex;align-items:center;justify-content:center;animation:fadeIn 0.2s ease-out;";
-    overlay.className = "luatools-loadedapps-overlay";
-    overlay.style.cssText =
-      "position:fixed;inset:0;background:rgba(0,0,0,0.75);backdrop-filter:blur(8px);z-index:99999;display:flex;align-items:center;justify-content:center;";
     const modal = document.createElement("div");
     const loadedAppsModalColors = getThemeColors();
     modal.style.cssText = `background:${loadedAppsModalColors.modalBg};color:${loadedAppsModalColors.text};border:2px solid ${loadedAppsModalColors.border};border-radius:8px;width:560px;padding:28px 32px;box-shadow:0 20px 60px rgba(0,0,0,.8), 0 0 0 1px ${loadedAppsModalColors.shadowRgba};animation:slideUp 0.1s ease-out;`;
@@ -10484,6 +11416,8 @@
       apps.forEach(function (item) {
         const a = document.createElement("a");
         a.href = "steam://install/" + String(item.appid);
+        a.className = "Focusable";
+        a.tabIndex = 0;
         a.textContent = String(item.name || item.appid);
         const linkColors = getThemeColors();
         a.style.cssText = `display:block;color:${linkColors.textSecondary};text-decoration:none;padding:10px 16px;margin-bottom:8px;background:rgba(${linkColors.rgbString},0.08);border:1px solid rgba(${linkColors.rgbString},0.2);border-radius:4px;transition:all 0.3s ease;`;
@@ -10511,10 +11445,12 @@
           e.preventDefault();
           const url = "https://steamdb.info/app/" + String(item.appid) + "/";
           try {
-            Millennium.callServerMethod("luatools", "OpenExternalUrl", {
-              url,
-              contentScriptQuery: "",
-            });
+            Promise.resolve(
+              Millennium.callServerMethod("luatools", "OpenExternalUrl", {
+                url,
+                contentScriptQuery: "",
+              }),
+            ).catch(function () {});
           } catch (_) {}
         };
         list.appendChild(a);
@@ -10533,15 +11469,19 @@
       "Left click to install, Right click for SteamDB",
     );
     const dismissBtn = document.createElement("a");
-    dismissBtn.className = "luatools-btn";
+    dismissBtn.className = "luatools-btn Focusable";
+    dismissBtn.tabIndex = 0;
+    dismissBtn.setAttribute("data-lt-close", "1");
     dismissBtn.innerHTML = "<span>" + lt("Dismiss") + "</span>";
     dismissBtn.href = "#";
     dismissBtn.onclick = function (e) {
       e.preventDefault();
       try {
-        Millennium.callServerMethod("luatools", "DismissLoadedApps", {
-          contentScriptQuery: "",
-        });
+        Promise.resolve(
+          Millennium.callServerMethod("luatools", "DismissLoadedApps", {
+            contentScriptQuery: "",
+          }),
+        ).catch(function () {});
       } catch (_) {}
       try {
         sessionStorage.setItem("LuaToolsLoadedAppsShown", "1");
@@ -10557,7 +11497,7 @@
     overlay.addEventListener("click", function (e) {
       if (e.target === overlay) overlay.remove();
     });
-    document.body.appendChild(overlay);
+    (document.body || document.documentElement).appendChild(overlay);
 
     // Re-scan elements for gamepad navigation
     setTimeout(function () {

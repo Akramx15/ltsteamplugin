@@ -77,11 +77,14 @@ local function _available_theme_files()
     
     local themes_json_path = fs.join(paths.get_plugin_dir(), "public", "themes", "themes.json")
     if fs.exists(themes_json_path) then
-        local success, data = pcall(cjson.decode, utils.read_text(themes_json_path))
-        if success and type(data) == "table" then
-            for _, item in ipairs(data) do
-                if type(item) == "table" and item.value then
-                    table.insert(themes, {value = tostring(item.value), label = tostring(item.label or item.value)})
+        local themes_text = utils.read_text(themes_json_path)
+        if utils.looks_like_json(themes_text) then
+            local success, data = pcall(cjson.decode, themes_text)
+            if success and type(data) == "table" then
+                for _, item in ipairs(data) do
+                    if type(item) == "table" and item.value then
+                        table.insert(themes, {value = tostring(item.value), label = tostring(item.label or item.value)})
+                    end
                 end
             end
         end

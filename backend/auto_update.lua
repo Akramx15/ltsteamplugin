@@ -89,7 +89,13 @@ function auto_update.check_for_updates_now()
     
     local pending_zip = paths.backend_path(config.UPDATE_PENDING_ZIP)
     local staging = paths.backend_path("update_staging")
-    if not fs.exists(staging) then fs.create_directories(staging) end
+    pcall(fs.remove_all, staging)
+    fs.create_directories(staging)
+    pcall(fs.remove, pending_zip)
+
+    if zip_url:find('["\r\n]') or token:find('["\r\n]') then
+        return { success = false, error = "Unsafe characters in update URL or token" }
+    end
 
     local is_windows = m_utils.getenv("OS") == "Windows_NT"
     local auth = ""
@@ -98,13 +104,15 @@ function auto_update.check_for_updates_now()
     if is_windows then
         -- Absolute bsdtar (unquoted: cmd /c mangles a leading quoted path), extract to staging then copy,
         -- so a failed extract never leaves the live plugin dir half-written.
-        cmd = string.format('C:\\Windows\\System32\\curl.exe -sL --max-time 180 %s-A "discord(dot)gg/luatools" "%s" -o "%s" && C:\\\\Windows\\\\System32\\\\tar.exe -xf "%s" -C "%s" && xcopy "%s\\\\*" "%s\\\\" /E /Y /I /Q >NUL', auth, zip_url, pending_zip, pending_zip, staging, staging, paths.get_plugin_dir())
+        cmd = string.format('%%SystemRoot%%\\System32\\curl.exe -fsL --max-time 180 %s-A "discord(dot)gg/luatools" "%s" -o "%s" && %%SystemRoot%%\\System32\\tar.exe -xf "%s" -C "%s" && %%SystemRoot%%\\System32\\xcopy.exe "%s\\*" "%s\\" /E /Y /I /Q >NUL', auth, zip_url, pending_zip, pending_zip, staging, staging, paths.get_plugin_dir())
     else
-        cmd = string.format('curl -L --max-time 180 %s-o "%s" "%s" && unzip -o -q "%s" -d "%s" && cp -R "%s/." "%s/"', auth, pending_zip, zip_url, pending_zip, staging, staging, paths.get_plugin_dir())
+        cmd = string.format('curl -fsL --max-time 180 %s-o "%s" "%s" && unzip -o -q "%s" -d "%s" && cp -R "%s/." "%s/"', auth, pending_zip, zip_url, pending_zip, staging, staging, paths.get_plugin_dir())
     end
 
     local out, status = m_utils.exec(cmd)
     if out == nil or (tonumber(status) or 1) ~= 0 then
+        pcall(fs.remove_all, staging)
+        if fs.exists(pending_zip) then pcall(fs.remove, pending_zip) end
         return { success = false, error = "Update download/extract failed (" .. tostring(status) .. ")" }
     end
     if compare_versions(utils.get_plugin_version(), latest_version) ~= 0 then
