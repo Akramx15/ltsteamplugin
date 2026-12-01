@@ -700,6 +700,77 @@ function OpenExternalUrl(arg1, arg2)
     return json_ok({ success = true })
 end
 
+function OpenSteamApp(appid, contentScriptQuery, mode)
+    -- JS passes { appid, contentScriptQuery, mode } -> alphabetical: (appid, contentScriptQuery, mode)
+    local raw_appid = appid
+    local raw_mode = mode
+    if type(appid) == "table" then
+        raw_appid = appid.appid
+        raw_mode = appid.mode
+    elseif raw_mode == nil and contentScriptQuery ~= nil then
+        local second = tostring(contentScriptQuery):match("^%s*(.-)%s*$"):lower()
+        if second == "details" or second == "install" or second == "library" then
+            raw_mode = second
+        end
+    end
+
+    local appid_str
+    if type(raw_appid) == "number" then
+        if raw_appid < 1 or raw_appid > 4294967295 or raw_appid ~= math.floor(raw_appid) then
+            return json_err("Invalid AppID")
+        end
+        appid_str = string.format("%.0f", raw_appid)
+    else
+        appid_str = tostring(raw_appid or ""):match("^%s*(.-)%s*$")
+        local numeric_appid = tonumber(appid_str)
+        if not appid_str:match("^[1-9][0-9]*$") or not numeric_appid or numeric_appid > 4294967295 then
+            return json_err("Invalid AppID")
+        end
+    end
+
+    local mode_str = tostring(raw_mode ~= nil and raw_mode or "details"):match("^%s*(.-)%s*$"):lower()
+    if mode_str == "" then mode_str = "details" end
+
+    local steam_url
+    if mode_str == "details" then
+        steam_url = "steam://nav/games/details/" .. appid_str
+    elseif mode_str == "install" then
+        steam_url = "steam://install/" .. appid_str
+    elseif mode_str == "library" then
+        steam_url = "steam://open/games"
+    else
+        return json_err("Invalid mode")
+    end
+
+    if type(m_utils) ~= "table" or type(m_utils.exec) ~= "function" then
+        return json_err("m_utils.exec unavailable")
+    end
+
+    local is_win = (m_utils.getenv("OS") or ""):find("Windows") ~= nil
+    local ok, out
+    if is_win then
+        local cmd = 'start "" "' .. steam_url .. '"'
+        local ok_dir, steam_dir = pcall(steam_utils.detect_steam_install_path)
+        if ok_dir and type(steam_dir) == "string" and steam_dir ~= "" and not steam_dir:find('["\r\n]') then
+            local steam_exe = fs.join(steam_dir, "steam.exe"):gsub("/", "\\")
+            if fs.exists(steam_exe) and not steam_exe:find('["\r\n]') then
+                cmd = 'start "" "' .. steam_exe .. '" -- "' .. steam_url .. '"'
+            end
+        end
+        logger.log("OpenSteamApp: executing " .. steam_url)
+        ok, out = pcall(m_utils.exec, cmd)
+    else
+        logger.log("OpenSteamApp: executing " .. steam_url)
+        ok, out = pcall(m_utils.exec, 'xdg-open "' .. steam_url .. '"')
+    end
+
+    if not ok then
+        logger.warn("OpenSteamApp failed: " .. tostring(out))
+        return json_err("Failed to launch Steam protocol")
+    end
+    return json_ok({ success = true, url = steam_url, mode = mode_str })
+end
+
 function OpenResourceSite(appid, contentScriptQuery, site)
     if type(appid) == "table" then
         site = appid.site

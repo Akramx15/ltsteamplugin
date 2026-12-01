@@ -355,7 +355,7 @@ ExecutePluginModule();
     if (globalThis[BRIDGE_KEY]?.started === true) return;
 
     const CHANNEL = "Akram.PostAdd.Install.v1";
-    const LIBRARY_WAIT_MS = 12000;
+    const LIBRARY_WAIT_MS = 3000;
     const LIBRARY_POLL_MS = 250;
     const RECENT_REQUEST_MS = 30000;
     const state = {
@@ -444,7 +444,7 @@ ExecutePluginModule();
         const appid = validAppId(request.appid);
         if (!appid || state.inFlight.has(appid.text)) return;
         const lastHandled = state.recentlyHandled.get(appid.text) || 0;
-        if (lastHandled > 0 && Date.now() - lastHandled < RECENT_REQUEST_MS) return;
+        if (request?.force !== true && lastHandled > 0 && Date.now() - lastHandled < RECENT_REQUEST_MS) return;
 
         state.inFlight.add(appid.text);
         try {

@@ -7,7 +7,7 @@
   "use strict";
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.8";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.9";
   }
 
   // Inject gamepad navigation CSS
@@ -674,14 +674,14 @@
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
     window.__LUATOOLS_LOADED__ = true;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.8";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.9";
   }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
-  const FALLBACK_PLUGIN_VERSION = "9.1.8";
+  const FALLBACK_PLUGIN_VERSION = "9.1.9";
 
   function getPluginVersionText() {
     try {
@@ -790,9 +790,37 @@
     );
   }
 
+  const STEAM_AVATAR_STORAGE_KEY = "__akrams_steam_avatar_url_v1__";
+
+  function readCachedSteamAvatar() {
+    try {
+      const storage = typeof window !== "undefined" && window.sessionStorage;
+      if (!storage || typeof storage.getItem !== "function") return "";
+      const stored = storage.getItem(STEAM_AVATAR_STORAGE_KEY) || "";
+      return isAllowedSteamAvatarUrl(stored) ? stored : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function writeCachedSteamAvatar(url) {
+    if (!isAllowedSteamAvatarUrl(url)) return;
+    try {
+      const storage = typeof window !== "undefined" && window.sessionStorage;
+      if (storage && typeof storage.setItem === "function") {
+        storage.setItem(STEAM_AVATAR_STORAGE_KEY, url);
+      }
+    } catch (_) {}
+  }
+
   function getSteamAvatarUrl() {
     if (isAllowedSteamAvatarUrl(cachedSteamAvatarUrl)) {
       return cachedSteamAvatarUrl;
+    }
+    const storedAvatarUrl = readCachedSteamAvatar();
+    if (storedAvatarUrl) {
+      cachedSteamAvatarUrl = storedAvatarUrl;
+      return storedAvatarUrl;
     }
     const selectors = [
       '#global_actions .user_avatar img',
@@ -804,6 +832,7 @@
       const source = image && (image.currentSrc || image.src);
       if (isAllowedSteamAvatarUrl(source)) {
         cachedSteamAvatarUrl = source;
+        writeCachedSteamAvatar(source);
         return source;
       }
     }
@@ -820,7 +849,6 @@
         try {
           const accountId = Number(window.g_AccountID);
           if (!Number.isInteger(accountId) || accountId <= 0) {
-            steamAvatarChecked = true;
             return "";
           }
           const response = await fetch(
@@ -833,6 +861,7 @@
           const source = profile && profile.avatar_url;
           if (!isAllowedSteamAvatarUrl(source)) return "";
           cachedSteamAvatarUrl = source;
+          writeCachedSteamAvatar(source);
           return source;
         } catch (_) {
           steamAvatarChecked = true;
@@ -850,25 +879,30 @@
     image.alt = getDisplayBrand();
     image.style.objectFit = "cover";
     image.style.borderRadius = "50%";
-    if (image.dataset.steamAvatar === "1" && image.src) return;
-    const update = async function () {
+    if (image.dataset && image.dataset.steamAvatar === "1" && image.src) return;
+    const retryDelays = [400, 1200];
+    const resolveAndApply = async function (attempt) {
+      if (attempt > 0 && !image.isConnected) return false;
+      if (image.dataset && image.dataset.steamAvatar === "1" && image.src) {
+        return true;
+      }
       const avatarUrl = getSteamAvatarUrl();
       if (avatarUrl) {
         image.src = avatarUrl;
-        image.dataset.steamAvatar = "1";
+        if (image.dataset) image.dataset.steamAvatar = "1";
         return true;
-      }
-      if (!image.src) {
-        const iconUrl = await fetchIconDataUrl();
-        if (iconUrl && image.isConnected && image.dataset.steamAvatar !== "1") {
-          image.src = iconUrl;
-        }
       }
       const fetchedAvatarUrl = await fetchSteamAvatarUrl();
-      if (fetchedAvatarUrl && image.isConnected) {
+      if (fetchedAvatarUrl && image.isConnected !== false) {
         image.src = fetchedAvatarUrl;
-        image.dataset.steamAvatar = "1";
+        if (image.dataset) image.dataset.steamAvatar = "1";
         return true;
+      }
+      if (attempt < retryDelays.length && image.isConnected !== false) {
+        setTimeout(function () {
+          void resolveAndApply(attempt + 1);
+        }, retryDelays[attempt]);
+        return false;
       }
       if (!image.src && typeof image.onerror === "function") {
         try {
@@ -877,7 +911,7 @@
       }
       return !!image.src;
     };
-    void update();
+    void resolveAndApply(0);
   }
 
   // App ID of the current store or community app page (supports /gamepad/app/<id>).
@@ -7273,6 +7307,75 @@
     }
     lastPostAddInstallAppId = normalizedAppid;
 
+    let backendDispatched = false;
+    let bridgeDispatched = false;
+
+    const triggerProtocolFallback = function (reason) {
+      backendLog(
+        "OpenSteamApp fallback (" + reason + "): appid=" + normalizedAppid,
+      );
+      try {
+        window.location.href = "steam://install/" + normalizedAppid;
+        return true;
+      } catch (error) {
+        backendLog("Could not open Steam install dialog: " + error);
+        return false;
+      }
+    };
+
+    const dispatchBackendSteamApp = function (mode, allowFallback) {
+      backendLog("OpenSteamApp (" + mode + "): appid=" + normalizedAppid);
+      return Promise.resolve(
+        Millennium.callServerMethod(INTERNAL_PLUGIN_ID, "OpenSteamApp", {
+          appid: normalizedAppid,
+          mode: mode,
+          contentScriptQuery: "",
+        }),
+      )
+        .then(function (rawResult) {
+          let parsed = rawResult;
+          if (typeof rawResult === "string") {
+            try {
+              parsed = JSON.parse(rawResult);
+            } catch (_) {}
+          }
+          if (parsed && parsed.success === false) {
+            backendLog(
+              "OpenSteamApp (" +
+                mode +
+                ") returned error: " +
+                (parsed.error || rawResult),
+            );
+            if (allowFallback && !bridgeDispatched) {
+              triggerProtocolFallback("backend-error");
+            }
+          }
+        })
+        .catch(function (err) {
+          backendLog("OpenSteamApp (" + mode + ") failed: " + err);
+          if (allowFallback && !bridgeDispatched) {
+            triggerProtocolFallback("backend-catch");
+          }
+        });
+    };
+
+    try {
+      if (
+        typeof Millennium !== "undefined" &&
+        Millennium &&
+        typeof Millennium.callServerMethod === "function"
+      ) {
+        backendDispatched = true;
+        void dispatchBackendSteamApp("details", true);
+        setTimeout(function () {
+          void dispatchBackendSteamApp("install", false);
+        }, 450);
+      }
+    } catch (error) {
+      backendDispatched = false;
+      backendLog("OpenSteamApp dispatch unavailable: " + error);
+    }
+
     try {
       const browserView =
         typeof SteamClient !== "undefined" && SteamClient
@@ -7281,38 +7384,41 @@
       if (browserView && typeof browserView.PostMessageToParent === "function") {
         const postResult = browserView.PostMessageToParent(
           POST_ADD_INSTALL_CHANNEL,
-          JSON.stringify({ type: "open_install", appid: normalizedAppid }),
+          JSON.stringify({
+            type: "open_install",
+            appid: normalizedAppid,
+            force: true,
+          }),
         );
         if (postResult === false) {
-          lastPostAddInstallAppId = "";
           throw new Error("PostMessageToParent returned false");
         }
+        bridgeDispatched = true;
         if (postResult && typeof postResult.catch === "function") {
           postResult.catch(function (err) {
             backendLog("Steam install bridge async failure: " + err);
             lastPostAddInstallAppId = "";
-            try {
-              window.location.href = "steam://install/" + normalizedAppid;
-            } catch (_) {}
+            if (!backendDispatched) {
+              triggerProtocolFallback("bridge-catch");
+            }
           });
         }
-        return true;
       }
     } catch (error) {
-      lastPostAddInstallAppId = "";
       backendLog("Steam install bridge unavailable: " + error);
     }
 
-    // Older Steam/Millennium builds may not expose the WebKit-to-SharedJS
-    // bridge. Keep Steam's own protocol as a narrow fallback.
-    try {
-      window.location.href = "steam://install/" + normalizedAppid;
+    if (backendDispatched || bridgeDispatched) {
       return true;
-    } catch (error) {
-      backendLog("Could not open Steam install dialog: " + error);
-      lastPostAddInstallAppId = "";
-      return false;
     }
+
+    // Older Steam/Millennium builds may not expose either backend or WebKit-to-SharedJS
+    // bridge. Keep Steam's own protocol as a narrow fallback.
+    if (triggerProtocolFallback("direct-fallback")) {
+      return true;
+    }
+    lastPostAddInstallAppId = "";
+    return false;
   }
 
   function openFixesForCurrentGame() {
@@ -11969,8 +12075,8 @@
                       ".luatools-go-game-btn",
                     );
                     if (!goGameBtn) {
-                      goGameBtn = document.createElement("a");
-                      goGameBtn.href = "#";
+                      goGameBtn = document.createElement("button");
+                      goGameBtn.type = "button";
                       btnRow.insertBefore(goGameBtn, hideBtn);
                     }
                     goGameBtn.className =
@@ -11983,10 +12089,13 @@
                       t("add.goToGame", "Go to Game & Install") +
                       "</span>";
                     goGameBtn.onclick = function (e) {
-                      e.preventDefault();
-                      if (overlay && overlay.parentElement) overlay.remove();
+                      if (e) {
+                        if (typeof e.preventDefault === "function") e.preventDefault();
+                        if (typeof e.stopPropagation === "function") e.stopPropagation();
+                      }
                       lastPostAddInstallAppId = "";
                       openSteamInstallDialog(appid);
+                      if (overlay && overlay.parentElement) overlay.remove();
                     };
                   }
                   hideBtn.className =
