@@ -37,8 +37,15 @@ function utils.write_text(path, text)
     return true
 end
 
+function utils.strip_bom(text)
+    if type(text) == "string" and text:sub(1, 3) == "\239\187\191" then
+        return text:sub(4)
+    end
+    return text
+end
+
 function utils.read_json(path)
-    local content = utils.read_text(path)
+    local content = utils.strip_bom(utils.read_text(path))
     if content == "" then return {} end
     if utils.looks_like_json(content) then
         local success, data = pcall(cjson.decode, content)
@@ -47,7 +54,7 @@ function utils.read_json(path)
         end
     end
     local backup_path = tostring(path) .. ".backup"
-    local backup = m_utils.read_file(backup_path)
+    local backup = utils.strip_bom(m_utils.read_file(backup_path))
     if backup and backup ~= "" and utils.looks_like_json(backup) then
         local backup_ok, backup_data = pcall(cjson.decode, backup)
         if backup_ok then
@@ -61,41 +68,186 @@ function utils.read_json(path)
 end
 
 -- Millennium 3.6.3's cjson binding raises through a native error path that leaves the
--- Lua state corrupted: the next RPC return crashes the host with 0xC0000005. So never
--- hand cjson.decode a string that is not JSON (a dead API returning an HTML error page
--- is what killed LuaTools on 2026-11-16).
-function utils.looks_like_json(text)
-    if type(text) ~= "string" then return false end
-    local first = text:find("[^%s]")
-    if not first then return false end
-    local head = text:sub(first, first)
-    if head ~= "{" and head ~= "[" then return false end
-    local last = #text
-    while last > first and text:sub(last, last):match("%s") do last = last - 1 end
-    local tail = text:sub(last, last)
-    if (head == "{" and tail ~= "}") or (head == "[" and tail ~= "]") then return false end
-    local depth, in_str, esc = 0, false, false
-    for i = first, last do
-        local b = text:byte(i)
-        if in_str then
-            if esc then esc = false
-            elseif b == 92 then esc = true
-            elseif b == 34 then in_str = false end
-        elseif b == 34 then in_str = true
-        elseif b == 123 or b == 91 then depth = depth + 1
-        elseif b == 125 or b == 93 then
-            depth = depth - 1
-            if depth < 0 then return false end
+-- Lua state corrupted: the next RPC return crashes the host with 0xC0000005. Validate the
+-- full RFC-8259 JSON token/grammar in pure Lua before ever calling cjson.decode.
+local function _json_skip_ws(s, i, len)
+    while i <= len do
+        local b = s:byte(i)
+        if b ~= 32 and b ~= 9 and b ~= 10 and b ~= 13 then break end
+        i = i + 1
+    end
+    return i
+end
+
+local function _json_is_hex(b)
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+end
+
+local function _json_parse_string(s, i, len)
+    if s:byte(i) ~= 34 then return nil end
+    i = i + 1
+    while i <= len do
+        local b = s:byte(i)
+        if b == 34 then
+            return i + 1
+        elseif b < 32 then
+            return nil
+        elseif b == 92 then
+            i = i + 1
+            if i > len then return nil end
+            local esc = s:byte(i)
+            if esc == 34 or esc == 92 or esc == 47 or esc == 98 or esc == 102
+                or esc == 110 or esc == 114 or esc == 116 then
+                i = i + 1
+            elseif esc == 117 then
+                if i + 4 > len then return nil end
+                for k = 1, 4 do
+                    if not _json_is_hex(s:byte(i + k)) then return nil end
+                end
+                i = i + 5
+            else
+                return nil
+            end
+        else
+            i = i + 1
         end
     end
-    return depth == 0 and not in_str
+    return nil
+end
+
+local function _json_parse_number(s, i, len)
+    if s:byte(i) == 45 then
+        i = i + 1
+        if i > len then return nil end
+    end
+    local d = s:byte(i)
+    if not d then return nil end
+    if d == 48 then
+        i = i + 1
+    elseif d >= 49 and d <= 57 then
+        i = i + 1
+        while i <= len do
+            local nb = s:byte(i)
+            if nb < 48 or nb > 57 then break end
+            i = i + 1
+        end
+    else
+        return nil
+    end
+    if i <= len and s:byte(i) == 46 then
+        i = i + 1
+        if i > len or s:byte(i) < 48 or s:byte(i) > 57 then return nil end
+        while i <= len and s:byte(i) >= 48 and s:byte(i) <= 57 do i = i + 1 end
+    end
+    if i <= len and (s:byte(i) == 101 or s:byte(i) == 69) then
+        i = i + 1
+        if i <= len and (s:byte(i) == 43 or s:byte(i) == 45) then i = i + 1 end
+        if i > len or s:byte(i) < 48 or s:byte(i) > 57 then return nil end
+        while i <= len and s:byte(i) >= 48 and s:byte(i) <= 57 do i = i + 1 end
+    end
+    return i
+end
+
+local _json_parse_value
+
+local function _json_parse_array(s, i, len, depth)
+    if depth > 64 then return nil end
+    i = _json_skip_ws(s, i + 1, len)
+    if i > len then return nil end
+    if s:byte(i) == 93 then return i + 1 end
+    while true do
+        i = _json_parse_value(s, i, len, depth + 1)
+        if not i then return nil end
+        i = _json_skip_ws(s, i, len)
+        if i > len then return nil end
+        local b = s:byte(i)
+        if b == 93 then return i + 1 end
+        if b ~= 44 then return nil end
+        i = _json_skip_ws(s, i + 1, len)
+        if i > len then return nil end
+    end
+end
+
+local function _json_parse_object(s, i, len, depth)
+    if depth > 64 then return nil end
+    i = _json_skip_ws(s, i + 1, len)
+    if i > len then return nil end
+    if s:byte(i) == 125 then return i + 1 end
+    while true do
+        i = _json_parse_string(s, i, len)
+        if not i then return nil end
+        i = _json_skip_ws(s, i, len)
+        if i > len or s:byte(i) ~= 58 then return nil end
+        i = _json_skip_ws(s, i + 1, len)
+        if i > len then return nil end
+        i = _json_parse_value(s, i, len, depth + 1)
+        if not i then return nil end
+        i = _json_skip_ws(s, i, len)
+        if i > len then return nil end
+        local b = s:byte(i)
+        if b == 125 then return i + 1 end
+        if b ~= 44 then return nil end
+        i = _json_skip_ws(s, i + 1, len)
+        if i > len then return nil end
+    end
+end
+
+_json_parse_value = function(s, i, len, depth)
+    if i > len then return nil end
+    local b = s:byte(i)
+    if b == 123 then
+        return _json_parse_object(s, i, len, depth)
+    elseif b == 91 then
+        return _json_parse_array(s, i, len, depth)
+    elseif b == 34 then
+        return _json_parse_string(s, i, len)
+    elseif b == 116 and s:sub(i, i + 3) == "true" then
+        return i + 4
+    elseif b == 102 and s:sub(i, i + 4) == "false" then
+        return i + 5
+    elseif b == 110 and s:sub(i, i + 3) == "null" then
+        return i + 4
+    elseif b == 45 or (b >= 48 and b <= 57) then
+        return _json_parse_number(s, i, len)
+    end
+    return nil
+end
+
+function utils.looks_like_json(text)
+    if type(text) ~= "string" then return false end
+    local s = utils.strip_bom(text)
+    local len = #s
+    local i = _json_skip_ws(s, 1, len)
+    if i > len then return false end
+    local b = s:byte(i)
+    local next_i
+    if b == 123 then
+        next_i = _json_parse_object(s, i, len, 1)
+    elseif b == 91 then
+        next_i = _json_parse_array(s, i, len, 1)
+    else
+        return false
+    end
+    if not next_i then return false end
+    next_i = _json_skip_ws(s, next_i, len)
+    return next_i == len + 1
+end
+
+function utils.is_mock_json_token(json_mod, text, is_cache)
+    if type(text) ~= "string" then return false end
+    if is_cache then
+        if not text:match("^ENCODED_CACHE_%d+$") then return false end
+    else
+        if not text:match("^[A-Z][A-Z0-9_]*$") then return false end
+    end
+    if type(json_mod) ~= "table" or type(json_mod.encode) ~= "function" then return false end
+    local ok_enc, probe = pcall(json_mod.encode, {})
+    return ok_enc and type(probe) == "string" and probe:match("^ENCODED_CACHE_%d+$") ~= nil
 end
 
 function utils.decode_json(text)
     if type(text) ~= "string" or text == "" then return {} end
-    if text:sub(1, 3) == "\239\187\191" then
-        text = text:sub(4)
-    end
+    text = utils.strip_bom(text)
     if not utils.looks_like_json(text) then return {} end
     local success, data = pcall(cjson.decode, text)
     if success then return data else return {} end
@@ -205,6 +357,7 @@ end
 
 function utils.count_apis(text)
     if not text or text == "" then return 0 end
+    text = utils.strip_bom(text)
     if utils.looks_like_json(text) then
         local success, data = pcall(cjson.decode, text)
         if success and type(data) == "table" and type(data.api_list) == "table" then
@@ -219,7 +372,7 @@ function utils.count_apis(text)
 end
 
 function utils.normalize_manifest_text(text)
-    local content = text or ""
+    local content = utils.strip_bom(text or "")
     -- remove whitespace
     content = content:match("^%s*(.-)%s*$")
     if content == "" then return content end
@@ -267,6 +420,100 @@ function utils.ensure_temp_download_dir()
         fs.create_directories(root)
     end
     return root
+end
+
+function utils.read_clean_error_log(err_log_path)
+    if type(err_log_path) ~= "string" or err_log_path == "" or not fs.exists(err_log_path) then
+        return ""
+    end
+    local raw = m_utils.read_file(err_log_path)
+    if type(raw) ~= "string" or raw == "" then return "" end
+    local text = raw:gsub("\r\n", "\n"):gsub("\r", "\n")
+    local best = ""
+    local fallback = ""
+    for line in text:gmatch("[^\n]+") do
+        local clean = line:gsub("[%c]", " "):match("^%s*(.-)%s*$") or ""
+        if clean ~= "" and not clean:match("^%% Total") and not clean:match("^Dload%s+Upload") then
+            fallback = clean
+            if clean:find("curl:", 1, true) or clean:find("tar", 1, true)
+                or clean:lower():find("error") or clean:lower():find("failed") then
+                best = clean
+            end
+        end
+    end
+    local picked = best ~= "" and best or fallback
+    if #picked > 240 then picked = picked:sub(1, 237) .. "..." end
+    return picked
+end
+
+function utils.format_downloader_error(stage, code, detail)
+    local c = tonumber(code)
+    local d = tostring(detail or "")
+    local dl = d:lower()
+    if stage == "extract" then
+        return "extract_failed", "extract_failed: فشل فك ضغط الحزمة (tar " .. tostring(c or "?") .. ") — قد تكون الحزمة تالفة أو محجوبة"
+    end
+    if c == 6 then
+        return "download_dns", "network: تعذّر الوصول إلى الخادم (DNS - curl 6). جرّب Cloudflare WARP أو تحقّق من الإنترنت"
+    elseif c == 28 then
+        return "download_timeout", "network: انتهت مهلة الاتصال بالمصدر (curl 28) — قد يكون المصدر محجوبًا أو بطيئًا"
+    elseif c == 35 or c == 56 or c == 60 then
+        return "download_tls_blocked", "network: تم قطع الاتصال المشفر SSL/TLS (curl " .. tostring(c) .. ") — غالبًا حجب مزود الإنترنت أو مكافح الفيروسات"
+    elseif c == 23 or c == 26 then
+        return "download_write", "write_failed: تعذّر حفظ ملف التنزيل على القرص (curl " .. tostring(c) .. ")"
+    elseif c == 22 then
+        if dl:find("404", 1, true) then
+            return "download_http_404", "http_404: الملف غير موجود على هذا المصدر (404)"
+        elseif dl:find("403", 1, true) or dl:find("401", 1, true) then
+            return "download_http_403", "http_403: رفض المصدر الطلب أو تم حجبه (HTTP 403)"
+        elseif dl:find("429", 1, true) then
+            return "download_http_429", "http_429: تم تجاوز حد الطلبات مؤقتًا (HTTP 429)"
+        end
+        return "download_http", "http_error: أرجع المصدر خطأ HTTP أثناء التنزيل (curl 22)"
+    elseif c ~= nil then
+        return "download_failed", "download_failed: فشل التنزيل من المصدر (curl " .. tostring(c) .. ")"
+    end
+    return "download_failed", "فشل التنزيل أو فك الضغط من المصدر"
+end
+
+function utils.launch_downloader_job(job_prefix, url, dest_path, extract_dir, state_file)
+    if type(url) ~= "string" or not (url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://") or url:find('["\r\n]') then
+        error("Invalid download URL")
+    end
+    for _, v in ipairs({ dest_path, extract_dir, state_file }) do
+        if type(v) ~= "string" or v == "" or v:find('["\r\n]') then
+            error("Unsafe downloader path")
+        end
+    end
+
+    local dest_root = utils.ensure_temp_download_dir()
+    local job_file = fs.join(dest_root, tostring(job_prefix) .. "_job.txt")
+    local err_log = fs.join(dest_root, tostring(job_prefix) .. "_err.log")
+    pcall(fs.remove, job_file)
+    pcall(fs.remove, err_log)
+
+    if m_utils.getenv("OS") == "Windows_NT" then
+        local script_path = fs.join(paths.get_plugin_dir(), "backend", "scripts", "downloader.cmd")
+        if not fs.exists(script_path) then
+            error("Missing downloader.cmd helper")
+        end
+        local job_body = table.concat({ url, dest_path, extract_dir, state_file, err_log }, "\n") .. "\n"
+        local wrote_job, werr = utils.write_text(job_file, job_body)
+        if not wrote_job then
+            error("Failed to write downloader job: " .. tostring(werr))
+        end
+        local cmd = string.format('cmd.exe /C start "Akram\'s Downloader" cmd.exe /S /C ""%s" "%s""', script_path, job_file)
+        m_utils.exec(cmd)
+    else
+        local sh_path = fs.join(paths.get_plugin_dir(), "backend", "scripts", "downloader.sh")
+        m_utils.exec('chmod +x "' .. sh_path .. '"')
+        local cmd = string.format(
+            'nohup bash "%s" "%s" "%s" "%s" "%s" > /dev/null 2>&1 &',
+            sh_path, url, dest_path, extract_dir, state_file
+        )
+        m_utils.exec(cmd)
+    end
+    return job_file, err_log
 end
 
 return utils

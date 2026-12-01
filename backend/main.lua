@@ -67,13 +67,7 @@ local function copy_webkit_files()
 
     local public_dir = fs.join(paths.get_plugin_dir(), "public")
 
-    local src_js = fs.join(public_dir, "luatools.js")
-    local dst_js = fs.join(target_webkit_dir, "luatools.js")
-    if fs.exists(src_js) then
-        local content = m_utils.read_file(src_js)
-        if content then m_utils.write_file(dst_js, content) end
-    end
-
+    -- .millennium/Dist/webkit.js carries the bundled browser UI; only CSS needs steamui/webkit sync.
     local src_css = fs.join(public_dir, "steamdb-webkit.css")
     local dst_css = fs.join(target_webkit_dir, "steamdb-webkit.css")
     if fs.exists(src_css) then
@@ -98,8 +92,10 @@ local function on_load()
     local ok_s, err_s = pcall(settings_manager.init_settings)
     if not ok_s then logger.warn("settings init failed: " .. tostring(err_s)) end
 
+    local has_update_banner = false
     local ok_u, upd_msg = pcall(auto_update.apply_pending_update_if_any)
-    if ok_u and upd_msg and upd_msg ~= "" then
+    if ok_u and type(upd_msg) == "string" and upd_msg ~= "" then
+        has_update_banner = true
         api_manifest.store_last_message(upd_msg)
     end
 
@@ -112,27 +108,42 @@ local function on_load()
     millennium.ready()
 
     -- Boot-time update check, throttled: a cold check can block ~3 min (GitHub + download) and
-    -- this backend is single-threaded, so it runs at most once per UPDATE_CHECK_INTERVAL_SECONDS.
+    -- this backend is single-threaded, so it runs at most once per UPDATE_CHECK_INTERVAL_SECONDS
+    -- and stamps update_last_check.txt ONLY when the check actually succeeded.
     local config = require("config")
     local stamp = paths.backend_path("update_last_check.txt")
     local last = tonumber(m_utils.read_file(stamp) or "") or 0
     if os.time() - last >= config.UPDATE_CHECK_INTERVAL_SECONDS then
         local ok_c, upd_res = pcall(auto_update.check_for_updates_now)
-        if ok_c and type(upd_res) == "table" and type(upd_res.message) == "string"
-            and upd_res.message:find("^LuaTools updated") then
-            api_manifest.store_last_message(upd_res.message)
+        if ok_c and type(upd_res) == "table" and upd_res.success == true then
+            pcall(m_utils.write_file, stamp, tostring(os.time()))
+            if upd_res.updated or (type(upd_res.message) == "string" and upd_res.message:find("^LuaTools updated")) then
+                has_update_banner = true
+                api_manifest.store_last_message(upd_res.message)
+                copy_webkit_files()
+            end
         elseif ok_c and type(upd_res) == "table" and type(upd_res.error) == "string" then
             logger.warn("Update check: " .. upd_res.error)
         elseif not ok_c then
             logger.warn("Update check failed: " .. tostring(upd_res))
         end
-        pcall(m_utils.write_file, stamp, tostring(os.time()))
     end
 
     local lic_ok, lic_reason = license.is_active()
     if not lic_ok then
-        logger.warn("License inactive: " .. tostring(lic_reason) .. " | hwid=" .. tostring(license.hwid()))
-        api_manifest.store_last_message("الإضافة مقفلة — كود التفعيل مو مطابق لهذا الجهاز")
+        local lic_err = license.last_error()
+        logger.warn("License inactive: " .. tostring(lic_reason) .. " | err=" .. tostring(lic_err) .. " | hwid=" .. tostring(license.hwid()))
+        if not has_update_banner then
+            local lic_msg = "الإضافة مقفلة — كود التفعيل غير صحيح"
+            if lic_reason == "missing" then
+                lic_msg = "الإضافة مقفلة — أدخل كود التفعيل في الإعدادات"
+            elseif lic_reason == "mismatch" then
+                lic_msg = "الإضافة مقفلة — كود التفعيل لا يطابق هذا الجهاز"
+            elseif lic_reason == "error" then
+                lic_msg = "الإضافة مقفلة — تعذّر التحقق من كود التفعيل (" .. tostring(lic_err ~= "" and lic_err or "PowerShell/WMI") .. ")"
+            end
+            api_manifest.store_last_message(lic_msg)
+        end
     end
 
     local keys = {}
@@ -369,10 +380,13 @@ function ReorderApis(params, contentScriptQuery)
         names = params.apiNames
     end
     -- Millennium's Lua bridge doesn't deep-deserialize nested JSON arrays/objects
-    if type(names) == "string" and utils.looks_like_json(names) then
-        local ok, parsed = pcall(cjson.decode, names)
-        if ok and type(parsed) == "table" then
-            names = parsed
+    if type(names) == "string" then
+        names = utils.strip_bom(names)
+        if utils.looks_like_json(names) then
+            local ok, parsed = pcall(cjson.decode, names)
+            if ok and type(parsed) == "table" then
+                names = parsed
+            end
         end
     end
     if type(names) ~= "table" then
@@ -395,9 +409,9 @@ function CheckApisForApp(appid)
 
     -- Ensure empty arrays encode as [] and not {}
     if res and type(res.results) == "table" and #res.results == 0 then
-        -- Serialize manually or inject cjson.empty_array
         local success_json = res.success and "true" or "false"
-        return '{"success":' .. success_json .. ',"results":[]}'
+        local nb_json = res.networkBlocked and "true" or "false"
+        return '{"success":' .. success_json .. ',"results":[],"networkBlocked":' .. nb_json .. '}'
     end
 
     return json_ok(res)
@@ -731,6 +745,7 @@ function GetSettingsConfig()
     end
     return json_ok({
         success       = true,
+        pluginVersion = utils.get_plugin_version(),
         schemaVersion = payload.version,
         schema        = payload.schema or {},
         values        = payload.values or {},
@@ -740,12 +755,173 @@ function GetSettingsConfig()
     })
 end
 
+local function _scrub_secrets(text)
+    local s = tostring(text or "")
+    for _, field in ipairs({
+        "morrenus_?api_?key",
+        "license_?key",
+        "auth_?key",
+        "api_?key",
+        "token",
+        "key",
+    }) do
+        s = s:gsub("(" .. field:gsub("%a", function(c)
+            return "[" .. c:upper() .. c:lower() .. "]"
+        end) .. "%s*[:=]%s*)%S+", "%1[RED]")
+    end
+    s = s:gsub("([Aa][Kk]%-[%w%-]+)", "[ID-RED]")
+    s = s:gsub("(%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x)", "[HWID-RED]")
+    return s
+end
+
+local function _detect_bst_diagnostics(steam_dir)
+    local dll_exists = false
+    local dll_size = 0
+    local loaders = {}
+    local legacy_dlls = {}
+    local toml_status = "missing"
+
+    if steam_dir ~= "" then
+        local dll_path = fs.join(steam_dir, "OpenSteamTool.dll")
+        if fs.exists(dll_path) then
+            dll_exists = true
+            if type(fs.file_size) == "function" then
+                local sz_ok, sz = pcall(fs.file_size, dll_path)
+                if sz_ok and type(sz) == "number" then dll_size = sz end
+            end
+        end
+        for _, name in ipairs({ "xinput1_4.dll", "dwmapi.dll" }) do
+            if fs.exists(fs.join(steam_dir, name)) then
+                table.insert(loaders, name)
+            end
+        end
+        for _, name in ipairs({ "winmm.dll", "hid.dll" }) do
+            if fs.exists(fs.join(steam_dir, name)) then
+                table.insert(legacy_dlls, name)
+            end
+        end
+        local toml_path = fs.join(steam_dir, "opensteamtool.toml")
+        if fs.exists(toml_path) then
+            local raw_toml = (m_utils.read_file(toml_path) or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+            local active_lines = {}
+            for line in raw_toml:gmatch("[^\n]+") do
+                if not line:match("^%s*#") then
+                    table.insert(active_lines, line:lower())
+                end
+            end
+            local norm = table.concat(active_lines, "\n")
+            if norm:find("stplug%-in", 1, false) then
+                toml_status = "ok"
+            elseif norm:find("scripts_dir", 1, true) then
+                toml_status = "legacy_scripts_dir"
+            else
+                toml_status = "mismatch"
+            end
+        end
+    end
+
+    local has_loader = #loaders > 0
+    local healthy = dll_exists and has_loader and (#legacy_dlls == 0)
+        and (toml_status == "ok" or toml_status == "missing")
+    return {
+        dllExists = dll_exists,
+        dllSize = dll_size,
+        hasLoader = has_loader,
+        loaders = (#loaders > 0) and loaders or "__EMPTY_ARRAY__",
+        legacyDlls = (#legacy_dlls > 0) and legacy_dlls or "__EMPTY_ARRAY__",
+        tomlStatus = toml_status,
+        healthy = healthy,
+    }, loaders, legacy_dlls
+end
+
+local function _count_stale_temp_dl()
+    local temp_dir = paths.backend_path("temp_dl")
+    if not fs.exists(temp_dir) then return 0 end
+    local ok_list, entries = pcall(fs.list, temp_dir)
+    if not ok_list or type(entries) ~= "table" then return 0 end
+    local now = os.time()
+    local stale = 0
+    for _, entry in ipairs(entries) do
+        local name = tostring(entry.name or "")
+        local lname = name:lower()
+        local is_dl_artifact = lname:match("_state%.json$")
+            or lname:match("_job%.txt$")
+            or lname:match("_err%.log$")
+            or lname:match("%.zip$")
+            or lname:match("^extracted_")
+        if is_dl_artifact then
+            local ts = entry.path and fs.last_write_time(entry.path) or nil
+            if lname:match("_state%.json$") or type(ts) ~= "number" or (now - ts) > 180 then
+                stale = stale + 1
+            end
+        end
+    end
+    return stale
+end
+
+function GetDiagnosticsSummary()
+    local ok, payload = pcall(function()
+        local plugin_ver = utils.get_plugin_version()
+        local ok_mv, mv = pcall(millennium.version)
+        local mill_ver = ok_mv and tostring(mv or "") or "unknown"
+        local steam_dir = steam_utils.detect_steam_install_path() or ""
+
+        local lic_ok, lic_reason = license.is_active()
+        local raw_hw = license.hwid()
+        local hwid_hint = ""
+        if type(raw_hw) == "string" and #raw_hw >= 4 and raw_hw ~= "UNKNOWN" then
+            hwid_hint = "****-****-****-" .. raw_hw:sub(-4)
+        end
+        local lic_err = license.last_error()
+
+        local bst, loaders, legacy_dlls = _detect_bst_diagnostics(steam_dir)
+        local stale_count = _count_stale_temp_dl()
+
+        local summary_lines = {
+            string.format("Plugin: Akram's v%s | Millennium: %s", plugin_ver, mill_ver),
+            string.format("Steam: %s", steam_dir ~= "" and steam_dir or "NOT_FOUND"),
+            string.format("License: active=%s reason=%s%s hwid=%s",
+                tostring(lic_ok), tostring(lic_reason),
+                lic_err ~= "" and (" err=" .. lic_err) or "",
+                hwid_hint ~= "" and hwid_hint or "UNKNOWN"),
+            string.format("BST: dll=%s (%dB) loaders=[%s] legacy=[%s] toml=%s healthy=%s",
+                tostring(bst.dllExists), bst.dllSize,
+                table.concat(loaders, ","), table.concat(legacy_dlls, ","),
+                bst.tomlStatus, tostring(bst.healthy)),
+            string.format("TempDL stale artifacts: %d", stale_count),
+        }
+        local summary_text = _scrub_secrets(table.concat(summary_lines, "\n"))
+
+        return {
+            success = true,
+            pluginVersion = plugin_ver,
+            millenniumVersion = mill_ver,
+            steamPath = steam_dir,
+            license = {
+                active = lic_ok == true,
+                reason = tostring(lic_reason or ""),
+                hasKey = license.current_key() ~= "",
+                hwidHint = hwid_hint,
+            },
+            betterSteamTools = bst,
+            tempDlStaleCount = stale_count,
+            summaryText = summary_text,
+        }
+    end)
+    if not ok then
+        logger.warn("GetDiagnosticsSummary failed: " .. tostring(payload))
+        return json_err(payload)
+    end
+    local encoded = json_ok(payload)
+    return encoded:gsub('"__EMPTY_ARRAY__"', '[]')
+end
+
 function GetThemes()
     local themes_json_path = fs.join(paths.get_plugin_dir(), "public", "themes", "themes.json")
     local themes_array = {}
 
     if fs.exists(themes_json_path) then
-        local text = utils.read_text(themes_json_path)
+        local text = utils.strip_bom(utils.read_text(themes_json_path))
         if utils.looks_like_json(text) then
             local success, data = pcall(cjson.decode, text)
             if success and type(data) == "table" then
@@ -769,6 +945,7 @@ function ApplySettingsChanges(changes)
     local payload = nil
 
     if type(changes) == "string" and changes ~= "" then
+        changes = utils.strip_bom(changes)
         if not utils.looks_like_json(changes) then
             logger.warn("ApplySettingsChanges: changes string is not JSON")
             return json_err("Invalid JSON payload")
@@ -783,8 +960,9 @@ function ApplySettingsChanges(changes)
         if type(decoded) == "table" and decoded.changes then
             payload = decoded.changes
         elseif type(decoded) == "table" and type(decoded.changesJson) == "string" then
-            if not utils.looks_like_json(decoded.changesJson) then return json_err("Invalid JSON payload") end
-            local ok2, inner = pcall(cjson.decode, decoded.changesJson)
+            local inner_json = utils.strip_bom(decoded.changesJson)
+            if not utils.looks_like_json(inner_json) then return json_err("Invalid JSON payload") end
+            local ok2, inner = pcall(cjson.decode, inner_json)
             if ok2 then payload = inner else return json_err("Invalid JSON payload") end
         else
             payload = decoded
@@ -794,8 +972,9 @@ function ApplySettingsChanges(changes)
         if changes.changes then
             payload = changes.changes
         elseif type(changes.changesJson) == "string" then
-            if not utils.looks_like_json(changes.changesJson) then return json_err("Invalid JSON payload") end
-            local ok2, inner = pcall(cjson.decode, changes.changesJson)
+            local inner_json = utils.strip_bom(changes.changesJson)
+            if not utils.looks_like_json(inner_json) then return json_err("Invalid JSON payload") end
+            local ok2, inner = pcall(cjson.decode, inner_json)
             if ok2 then payload = inner else return json_err("Invalid JSON payload") end
         else
             payload = changes

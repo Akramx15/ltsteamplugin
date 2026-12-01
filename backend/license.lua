@@ -6,6 +6,7 @@ local license = {}
 
 local m_utils = require("utils")
 local paths   = require("paths")
+local logger  = require("plugin_logger")
 
 local _cache = {}
 
@@ -17,10 +18,14 @@ end
 
 local function run_ps(args)
     local script = paths.backend_path("license.ps1")
-    local cmd = string.format('powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s" %s', script, args)
-    local out = m_utils.exec(cmd)
-    if type(out) ~= "string" then return nil end
-    return out
+    local cmd = string.format('powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s" %s 2>&1', script, args)
+    local out, status = m_utils.exec(cmd)
+    if type(out) ~= "string" then return nil, status end
+    return out, status
+end
+
+function license.last_error()
+    return _cache.last_err or ""
 end
 
 function license.current_key()
@@ -30,10 +35,20 @@ end
 -- "9043-844F-B85C-3A31" for this machine, or "" when PowerShell failed.
 function license.hwid()
     if _cache.hwid then return _cache.hwid end
-    local out = run_ps("-PrintHwid")
+    local out, status = run_ps("-PrintHwid")
     if out then
-        local hw = out:match("HWID=([%w%-]+)")
-        if hw then _cache.hwid = hw:upper() end
+        local upper = out:upper()
+        local hw = upper:match("HWID=(%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x)")
+        if hw then
+            _cache.hwid = hw
+        else
+            local err = upper:match("ERR=([%w_%-]+)")
+            _cache.last_err = err or (out:find("ConstrainedLanguage", 1, true) and "CONSTRAINED_LANGUAGE") or ("PS_EXIT_" .. tostring(status or "?"))
+            logger.warn("License HWID check failed: " .. tostring(_cache.last_err))
+        end
+    else
+        _cache.last_err = "PS_EXEC_FAILED"
+        logger.warn("License HWID PowerShell launch failed")
     end
     return _cache.hwid or ""
 end
@@ -48,10 +63,26 @@ function license.is_active()
         if _cache[key] then return true, "ok" end
         return false, "mismatch"
     end
-    local out = run_ps(string.format('-Key "%s"', key))
-    if not out then return false, "error" end
-    if out:find("RESULT=OK") then _cache[key] = true; return true, "ok" end
-    if out:find("RESULT=BAD") then _cache[key] = false; return false, "mismatch" end
+    local out, status = run_ps(string.format('-Key "%s"', key))
+    if not out then
+        _cache.last_err = "PS_EXEC_FAILED"
+        logger.warn("License verification PowerShell launch failed")
+        return false, "error"
+    end
+    local upper = out:upper()
+    if upper:find("RESULT=OK", 1, true) then
+        _cache.last_err = ""
+        _cache[key] = true
+        return true, "ok"
+    end
+    if upper:find("RESULT=BAD", 1, true) then
+        _cache.last_err = ""
+        _cache[key] = false
+        return false, "mismatch"
+    end
+    local err = upper:match("ERR=([%w_%-]+)")
+    _cache.last_err = err or (out:find("ConstrainedLanguage", 1, true) and "CONSTRAINED_LANGUAGE") or ("PS_EXIT_" .. tostring(status or "?"))
+    logger.warn("License verification error: " .. tostring(_cache.last_err))
     return false, "error"
 end
 

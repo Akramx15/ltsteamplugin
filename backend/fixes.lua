@@ -13,6 +13,19 @@ local FIXES_WEB_PAGE = "https://lua.tools/fixes"
 local FIXES_CACHE_TTL_SECONDS = 600
 local STALE_FIX_SECONDS = 180
 local _FIXES_CACHE = {}
+local FIX_STATE = {}
+
+local function _set_fix_state(appid, state)
+    FIX_STATE[appid] = state
+end
+
+local function _copy_fix_state(appid)
+    local s = FIX_STATE[appid]
+    if type(s) ~= "table" then return nil end
+    local copy = {}
+    for k, v in pairs(s) do copy[k] = v end
+    return copy
+end
 
 local function _state_file_age(state_file)
     local ts = fs.last_write_time(state_file)
@@ -148,8 +161,11 @@ function fixes.apply_game_fix(appid, download_url, install_path, fix_type, game_
     end
 
     local dest_root = utils.ensure_temp_download_dir()
-    local dest_zip = fs.join(dest_root, "fix_" .. tostring(appid) .. ".zip")
-    local state_file = fs.join(dest_root, "fix_" .. tostring(appid) .. "_state.json")
+    local prefix = "fix_" .. tostring(appid)
+    local dest_zip = fs.join(dest_root, prefix .. ".zip")
+    local state_file = fs.join(dest_root, prefix .. "_state.json")
+    local job_file = fs.join(dest_root, prefix .. "_job.txt")
+    local err_log = fs.join(dest_root, prefix .. "_err.log")
 
     if fs.exists(state_file) then
         local prev = utils.decode_json(m_utils.read_file(state_file) or "") or {}
@@ -161,24 +177,23 @@ function fixes.apply_game_fix(appid, download_url, install_path, fix_type, game_
     end
 
     pcall(fs.remove, dest_zip)
+    pcall(fs.remove, job_file)
+    pcall(fs.remove, err_log)
     logger.log("LuaTools: Applying fix to " .. tostring(install_path))
-    m_utils.write_file(state_file, '{"status": "downloading"}')
+    m_utils.write_file(state_file, '{"status":"downloading"}')
+    _set_fix_state(appid, { status = "downloading" })
 
-    local is_windows = m_utils.getenv("OS") == "Windows_NT"
-    if is_windows then
-        local cmd = string.format(
-            'cmd.exe /C start "Akram\'s Downloader" cmd.exe /C "color 0B && echo Akram\'s is downloading the requested files... && echo Please keep this window open until it closes automatically. && echo. && (echo {"status": "downloading"} > "%s" && "%%SystemRoot%%/System32/curl.exe" -f -# -L -A "discord(dot)gg/luatools" "%s" -o "%s" && echo {"status": "extracting"} > "%s" && echo. && echo Extracting files... && "%%SystemRoot%%/System32/tar.exe" -xf "%s" -C "%s" && echo {"status": "extracted"} > "%s") || (echo. && echo ERROR: Download or extraction failed! && echo {"status": "failed"} > "%s" && "%%SystemRoot%%/System32/timeout.exe" /t 5)"',
-            state_file, download_url, dest_zip, state_file, dest_zip, install_path, state_file, state_file
-        )
-        m_utils.exec(cmd)
-    else
-        local sh_path = fs.join(paths.get_plugin_dir(), "backend", "scripts", "downloader.sh")
-        m_utils.exec('chmod +x "' .. sh_path .. '"')
-        local cmd = string.format(
-            'nohup bash "%s" "%s" "%s" "%s" "%s" > /dev/null 2>&1 &',
-            sh_path, download_url, dest_zip, install_path, state_file
-        )
-        m_utils.exec(cmd)
+    local ok_launch, launch_err = pcall(
+        utils.launch_downloader_job,
+        prefix, download_url, dest_zip, install_path, state_file
+    )
+    if not ok_launch then
+        pcall(fs.remove, state_file)
+        pcall(fs.remove, job_file)
+        pcall(fs.remove, err_log)
+        local msg = tostring(launch_err)
+        _set_fix_state(appid, { status = "failed", success = false, error = msg })
+        return { success = false, error = msg }
     end
 
     return { success = true }
@@ -189,54 +204,93 @@ function fixes.get_apply_status(appid)
     if not appid then return { success = false, error = "Invalid appid" } end
 
     local dest_root = utils.ensure_temp_download_dir()
-    local state_file = fs.join(dest_root, "fix_" .. tostring(appid) .. "_state.json")
-    local dest_zip = fs.join(dest_root, "fix_" .. tostring(appid) .. ".zip")
+    local prefix = "fix_" .. tostring(appid)
+    local state_file = fs.join(dest_root, prefix .. "_state.json")
+    local dest_zip = fs.join(dest_root, prefix .. ".zip")
+    local job_file = fs.join(dest_root, prefix .. "_job.txt")
+    local err_log = fs.join(dest_root, prefix .. "_err.log")
+
+    local function cleanup_fix_temps()
+        pcall(fs.remove, state_file)
+        pcall(fs.remove, dest_zip)
+        pcall(fs.remove, job_file)
+        pcall(fs.remove, err_log)
+    end
 
     if not fs.exists(state_file) then
+        local prev = _copy_fix_state(appid)
+        if prev then
+            if prev.status == "downloading" or prev.status == "extracting" then
+                cleanup_fix_temps()
+                local lost = {
+                    status = "failed",
+                    success = false,
+                    errorCode = "missing_state",
+                    error = "تعذّرت متابعة حالة تنزيل الإصلاح — فُقد ملف الحالة",
+                }
+                _set_fix_state(appid, lost)
+                return { success = true, state = lost }
+            end
+            return { success = true, state = prev }
+        end
         return { success = true, state = { status = "done" } }
     end
 
-    local content = m_utils.read_file(state_file)
-    if content and content ~= "" then
+    local content = utils.strip_bom(m_utils.read_file(state_file) or "")
+    if content ~= "" then
         if utils.looks_like_json(content) then
             local success, data = pcall(cjson.decode, content)
             if success and type(data) == "table" and data.status then
                 if (data.status == "downloading" or data.status == "extracting")
                     and _state_file_age(state_file) > STALE_FIX_SECONDS then
-                    pcall(fs.remove, state_file)
-                    pcall(fs.remove, dest_zip)
-                    return {
-                        success = true,
-                        state = {
-                            status = "failed",
-                            success = false,
-                            errorCode = "timeout",
-                            error = "انتهت مهلة تنزيل الإصلاح — أُغلقت النافذة أو تعذّر الاتصال",
-                        },
+                    cleanup_fix_temps()
+                    local stale = {
+                        status = "failed",
+                        success = false,
+                        errorCode = "timeout",
+                        error = "انتهت مهلة تنزيل الإصلاح — أُغلقت النافذة أو تعذّر الاتصال",
                     }
+                    _set_fix_state(appid, stale)
+                    return { success = true, state = stale }
                 end
                 if data.status == "extracted" then
                     data.status = "done"
-                    pcall(fs.remove, state_file)
-                    pcall(fs.remove, dest_zip)
+                    data.success = true
+                    cleanup_fix_temps()
+                    _set_fix_state(appid, { status = "done", success = true })
                 elseif data.status == "failed" then
-                    pcall(fs.remove, state_file)
-                    pcall(fs.remove, dest_zip)
-                    data.error = data.error or "فشل تنزيل أو فك ضغط ملفات الإصلاح"
+                    local err_detail = utils.read_clean_error_log(err_log)
+                    logger.warn(string.format(
+                        "LuaTools: Fix failed appid=%s stage=%s code=%s detail=%s",
+                        tostring(appid), tostring(data.stage or "unknown"), tostring(data.code or "?"), err_detail
+                    ))
+                    local err_code, err_msg = utils.format_downloader_error(data.stage, data.code, err_detail)
+                    if type(data.error) == "string" and data.error ~= "" then
+                        err_msg = data.error
+                    end
+                    cleanup_fix_temps()
+                    data.errorCode = err_code
+                    data.error = err_msg
+                    data.success = false
+                    _set_fix_state(appid, { status = "failed", success = false, errorCode = err_code, error = err_msg })
+                else
+                    _set_fix_state(appid, { status = data.status, error = data.error })
                 end
                 return { success = true, state = data }
             end
         elseif _state_file_age(state_file) > 5 then
-            pcall(fs.remove, state_file)
-            pcall(fs.remove, dest_zip)
-            return { success = true, state = { status = "failed", error = "تعذّرت قراءة حالة تنزيل الإصلاح" } }
+            cleanup_fix_temps()
+            local corrupt = { status = "failed", success = false, error = "تعذّرت قراءة حالة تنزيل الإصلاح" }
+            _set_fix_state(appid, corrupt)
+            return { success = true, state = corrupt }
         end
     end
 
     if _state_file_age(state_file) > STALE_FIX_SECONDS then
-        pcall(fs.remove, state_file)
-        pcall(fs.remove, dest_zip)
-        return { success = true, state = { status = "failed", error = "انتهت مهلة تنزيل الإصلاح" } }
+        cleanup_fix_temps()
+        local expired = { status = "failed", success = false, errorCode = "timeout", error = "انتهت مهلة تنزيل الإصلاح" }
+        _set_fix_state(appid, expired)
+        return { success = true, state = expired }
     end
 
     return { success = true, state = { status = "downloading" } }

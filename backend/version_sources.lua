@@ -3,6 +3,7 @@ local fs = require("fs")
 local http_client = require("http_client")
 local paths = require("paths")
 local m_utils = require("utils")
+local plugin_utils = require("plugin_utils")
 
 local version_sources = {}
 
@@ -339,6 +340,10 @@ local function read_cache(appid, depot_ids)
     local read_ok, content = pcall(m_utils.read_file, path)
     if not read_ok or type(content) ~= "string" or content == "" or #content > MAX_CACHE_BYTES then
         return nil, "cache_read_failed"
+    end
+    content = plugin_utils.strip_bom(content)
+    if not plugin_utils.looks_like_json(content) and not plugin_utils.is_mock_json_token(cjson, content, true) then
+        return nil, "cache_invalid"
     end
     local decode_ok, raw = pcall(cjson.decode, content)
     if not decode_ok or type(raw) ~= "table" or tonumber(raw.schemaVersion) ~= CACHE_SCHEMA_VERSION or

@@ -9,6 +9,139 @@ local steam_utils = require("steam_utils")
 
 local auto_update = {}
 
+-- Compare version tables component by component (can't use <= on tables in Lua)
+local function compare_versions(a, b)
+    local ta = utils.parse_version(a)
+    local tb = utils.parse_version(b)
+    local len = math.max(#ta, #tb)
+    for i = 1, len do
+        local ai = ta[i] or 0
+        local bi = tb[i] or 0
+        if ai < bi then return -1
+        elseif ai > bi then return 1
+        end
+    end
+    return 0
+end
+
+local function cleanup_update_artifacts(staging, pending_zip)
+    if staging then pcall(fs.remove_all, staging) end
+    if pending_zip and fs.exists(pending_zip) then pcall(fs.remove, pending_zip) end
+end
+
+local function strip_tag_prefix(tag_name, tag_prefix)
+    local v = tostring(tag_name or "")
+    if tag_prefix ~= "" and v:sub(1, #tag_prefix) == tag_prefix then
+        return v:sub(#tag_prefix + 1)
+    end
+    if tag_prefix == "" and v:sub(1, 1) == "v" then
+        return v:sub(2)
+    end
+    return v
+end
+
+local function apply_staged_tree(staging, expected_version)
+    local is_windows = m_utils.getenv("OS") == "Windows_NT"
+    local plugin_dir = paths.get_plugin_dir()
+    local cmd
+    if is_windows then
+        -- robocopy returns 0..7 on success and >=8 on real copy errors; /E keeps user settings intact.
+        cmd = string.format(
+            '%%SystemRoot%%\\System32\\robocopy.exe "%s" "%s" /E /R:2 /W:1 /NFL /NDL /NJH /NJS >NUL 2>&1 & if errorlevel 8 (exit /b 1) else (exit /b 0)',
+            staging, plugin_dir
+        )
+    else
+        cmd = string.format('cp -R "%s/." "%s/"', staging, plugin_dir)
+    end
+    local out, status = m_utils.exec(cmd)
+    if out == nil or (status ~= nil and tonumber(status) ~= 0) then
+        logger.warn("AutoUpdate copy failed status=" .. tostring(status) .. " out=" .. tostring(out or ""))
+        return false, "Update copy failed (" .. tostring(status) .. ")"
+    end
+    if expected_version and expected_version ~= "" then
+        local live_ver = utils.get_plugin_version()
+        if compare_versions(live_ver, expected_version) ~= 0 then
+            return false, "Update verification failed: plugin.json is " .. tostring(live_ver)
+        end
+    end
+    return true
+end
+
+function auto_update.apply_pending_update_if_any()
+    local pending_zip = paths.backend_path(config.UPDATE_PENDING_ZIP)
+    local staging = paths.backend_path("update_staging")
+    local staged_manifest = fs.join(staging, "plugin.json")
+    local has_staged = fs.exists(staged_manifest)
+    local has_zip = fs.exists(pending_zip)
+    if not has_staged and not has_zip then
+        return ""
+    end
+
+    local is_windows = m_utils.getenv("OS") == "Windows_NT"
+    if not has_staged and has_zip then
+        pcall(fs.remove_all, staging)
+        fs.create_directories(staging)
+        local cmd
+        if is_windows then
+            cmd = string.format('%%SystemRoot%%\\System32\\tar.exe -xf "%s" -C "%s"', pending_zip, staging)
+        else
+            cmd = string.format('unzip -o -q "%s" -d "%s"', pending_zip, staging)
+        end
+        local out, status = m_utils.exec(cmd)
+        if out == nil or (status ~= nil and tonumber(status) ~= 0) or not fs.exists(staged_manifest) then
+            logger.warn("Pending update extract failed status=" .. tostring(status))
+            cleanup_update_artifacts(staging, pending_zip)
+            return ""
+        end
+    end
+
+    local staged_data = utils.read_json(staged_manifest)
+    local staged_ver = type(staged_data) == "table" and tostring(staged_data.version or "") or ""
+    local current_ver = utils.get_plugin_version()
+    if staged_ver == "" or compare_versions(staged_ver, current_ver) <= 0 then
+        cleanup_update_artifacts(staging, pending_zip)
+        return ""
+    end
+
+    local applied, err = apply_staged_tree(staging, staged_ver)
+    cleanup_update_artifacts(staging, pending_zip)
+    if not applied then
+        logger.warn("Pending update apply failed: " .. tostring(err))
+        return ""
+    end
+    logger.log("AutoUpdate: Applied pending update to " .. staged_ver)
+    return "LuaTools updated to " .. staged_ver .. "."
+end
+
+local function resolve_latest_via_redirect(owner, repo, asset_name, tag_prefix)
+    if not owner:match("^[%w%.%-_]+$") or not repo:match("^[%w%.%-_]+$") or not asset_name:match("^[%w%.%-_]+$") then
+        return "", ""
+    end
+    local latest_page = "https://github.com/" .. owner .. "/" .. repo .. "/releases/latest"
+    local is_windows = m_utils.getenv("OS") == "Windows_NT"
+    local cmd
+    if is_windows then
+        cmd = string.format(
+            '%%SystemRoot%%\\System32\\curl.exe -fsI -L --connect-timeout 10 --max-time 15 -A "LuaTools-Updater" -o NUL -w "%%{url_effective}" "%s"',
+            latest_page
+        )
+    else
+        cmd = string.format(
+            'curl -fsI -L --connect-timeout 10 --max-time 15 -A "LuaTools-Updater" -o /dev/null -w "%%{url_effective}" "%s"',
+            latest_page
+        )
+    end
+    local out, status = m_utils.exec(cmd)
+    if type(out) ~= "string" or (status ~= nil and tonumber(status) ~= 0) then
+        return "", ""
+    end
+    local tag_name = out:match("/releases/tag/([%w%.%-_]+)")
+    if not tag_name or tag_name == "" then return "", "" end
+    local version = strip_tag_prefix(tag_name, tag_prefix)
+    local zip_url = "https://github.com/" .. owner .. "/" .. repo .. "/releases/latest/download/" .. asset_name
+    return version, zip_url
+end
+
 function auto_update.check_for_updates_now()
     local cfg_path = paths.backend_path(config.UPDATE_CONFIG_FILE)
     local cfg = utils.read_json(cfg_path)
@@ -44,10 +177,7 @@ function auto_update.check_for_updates_now()
         if resp and resp.status == 200 and resp.body then
             local data = utils.decode_json(resp.body)
             local tag_name = data.tag_name or ""
-            latest_version = tag_name or data.name or ""
-            if tag_prefix ~= "" and latest_version:sub(1, #tag_prefix) == tag_prefix then
-                latest_version = latest_version:sub(#tag_prefix + 1)
-            end
+            latest_version = strip_tag_prefix(tag_name ~= "" and tag_name or (data.name or ""), tag_prefix)
             
             for _, asset in ipairs(data.assets or {}) do
                 if asset.name == asset_name then
@@ -59,6 +189,11 @@ function auto_update.check_for_updates_now()
                 -- no third-party fallback: it serves unverified zips (supply chain)
                 return { success = false, error = "Release has no " .. asset_name .. " asset" }
             end
+        elseif tag == "" and owner ~= "" and repo ~= "" then
+            local st = resp and tonumber(resp.status) or 0
+            if st == 403 or st == 429 or st == 0 then
+                latest_version, zip_url = resolve_latest_via_redirect(owner, repo, asset_name, tag_prefix)
+            end
         end
     end
     
@@ -68,32 +203,17 @@ function auto_update.check_for_updates_now()
     
     local current_version = utils.get_plugin_version()
 
-    -- Compare version tables component by component (can't use <= on tables in Lua)
-    local function compare_versions(a, b)
-        local ta = utils.parse_version(a)
-        local tb = utils.parse_version(b)
-        local len = math.max(#ta, #tb)
-        for i = 1, len do
-            local ai = ta[i] or 0
-            local bi = tb[i] or 0
-            if ai < bi then return -1
-            elseif ai > bi then return 1
-            end
-        end
-        return 0
-    end
-
     if compare_versions(latest_version, current_version) <= 0 then
-        return { success = true, message = "Up-to-date (current " .. current_version .. ")" }
+        return { success = true, updated = false, message = "Up-to-date (current " .. current_version .. ")" }
     end
     
     local pending_zip = paths.backend_path(config.UPDATE_PENDING_ZIP)
     local staging = paths.backend_path("update_staging")
-    pcall(fs.remove_all, staging)
+    cleanup_update_artifacts(staging, pending_zip)
     fs.create_directories(staging)
-    pcall(fs.remove, pending_zip)
 
     if zip_url:find('["\r\n]') or token:find('["\r\n]') then
+        cleanup_update_artifacts(staging, pending_zip)
         return { success = false, error = "Unsafe characters in update URL or token" }
     end
 
@@ -102,27 +222,32 @@ function auto_update.check_for_updates_now()
     if token ~= "" then auth = '-H "Authorization: Bearer ' .. token .. '" ' end
     local cmd
     if is_windows then
-        -- Absolute bsdtar (unquoted: cmd /c mangles a leading quoted path), extract to staging then copy,
-        -- so a failed extract never leaves the live plugin dir half-written.
-        cmd = string.format('%%SystemRoot%%\\System32\\curl.exe -fsL --max-time 180 %s-A "discord(dot)gg/luatools" "%s" -o "%s" && %%SystemRoot%%\\System32\\tar.exe -xf "%s" -C "%s" && %%SystemRoot%%\\System32\\xcopy.exe "%s\\*" "%s\\" /E /Y /I /Q >NUL', auth, zip_url, pending_zip, pending_zip, staging, staging, paths.get_plugin_dir())
+        cmd = string.format(
+            '%%SystemRoot%%\\System32\\curl.exe -fsSL --connect-timeout 15 --max-time 180 %s-A "discord(dot)gg/luatools" "%s" -o "%s" && %%SystemRoot%%\\System32\\tar.exe -xf "%s" -C "%s"',
+            auth, zip_url, pending_zip, pending_zip, staging
+        )
     else
-        cmd = string.format('curl -fsL --max-time 180 %s-o "%s" "%s" && unzip -o -q "%s" -d "%s" && cp -R "%s/." "%s/"', auth, pending_zip, zip_url, pending_zip, staging, staging, paths.get_plugin_dir())
+        cmd = string.format(
+            'curl -fsSL --connect-timeout 15 --max-time 180 %s-o "%s" "%s" && unzip -o -q "%s" -d "%s"',
+            auth, pending_zip, zip_url, pending_zip, staging
+        )
     end
 
     local out, status = m_utils.exec(cmd)
-    if out == nil or (tonumber(status) or 1) ~= 0 then
-        pcall(fs.remove_all, staging)
-        if fs.exists(pending_zip) then pcall(fs.remove, pending_zip) end
+    if out == nil or (status ~= nil and tonumber(status) ~= 0) then
+        logger.warn("AutoUpdate download/extract failed status=" .. tostring(status) .. " out=" .. tostring(out or ""))
+        cleanup_update_artifacts(staging, pending_zip)
         return { success = false, error = "Update download/extract failed (" .. tostring(status) .. ")" }
     end
-    if compare_versions(utils.get_plugin_version(), latest_version) ~= 0 then
-        return { success = false, error = "Update verification failed: plugin.json is " .. tostring(utils.get_plugin_version()) }
+
+    local applied, apply_err = apply_staged_tree(staging, latest_version)
+    cleanup_update_artifacts(staging, pending_zip)
+    if not applied then
+        return { success = false, error = apply_err }
     end
-    pcall(fs.remove_all, staging)
-    if fs.exists(pending_zip) then fs.remove(pending_zip) end
 
     local msg = "LuaTools updated to " .. latest_version .. ". Please restart Steam."
-    return { success = true, message = msg }
+    return { success = true, updated = true, message = msg }
 end
 
 function auto_update.restart_steam()
@@ -141,10 +266,6 @@ function auto_update.restart_steam()
         return true
     end
     return false
-end
-
-function auto_update.apply_pending_update_if_any()
-    return ""
 end
 
 return auto_update

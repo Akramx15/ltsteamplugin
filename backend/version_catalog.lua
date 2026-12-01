@@ -247,7 +247,10 @@ local function safe_get_json(url, maximum_bytes, request_budget)
     if type(body) ~= "string" or body == "" then return nil, "empty_response" end
     if #body > maximum_bytes then return nil, "response_too_large" end
 
-    if not plugin_utils.looks_like_json(body) then return nil, "invalid_json" end
+    body = plugin_utils.strip_bom(body)
+    if not plugin_utils.looks_like_json(body) and not plugin_utils.is_mock_json_token(cjson, body, false) then
+        return nil, "invalid_json"
+    end
     local decoded_ok, decoded = pcall(cjson.decode, body)
     if not decoded_ok or type(decoded) ~= "table" then return nil, "invalid_json" end
     return decoded
@@ -400,6 +403,10 @@ local function read_cache_document(appid)
         return { entries = {} }, "cache_read_failed"
     end
 
+    content = plugin_utils.strip_bom(content)
+    if not plugin_utils.looks_like_json(content) and not plugin_utils.is_mock_json_token(cjson, content, true) then
+        return { entries = {} }, "cache_invalid"
+    end
     local decode_ok, raw = pcall(cjson.decode, content)
     if not decode_ok or type(raw) ~= "table" or tonumber(raw.schemaVersion) ~= SCHEMA_VERSION or
         normalize_decimal_string(raw.appid, UINT32_MAX, false) ~= appid then

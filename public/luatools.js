@@ -5,6 +5,10 @@
 // ============================================
 (function () {
   "use strict";
+  if (typeof window !== "undefined") {
+    if (window.__LUATOOLS_LOADED__) return;
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.5";
+  }
 
   // Inject gamepad navigation CSS
   const gamepadCSS = document.createElement("style");
@@ -667,11 +671,32 @@
 // ============================================
 (function () {
   "use strict";
+  if (typeof window !== "undefined") {
+    if (window.__LUATOOLS_LOADED__) return;
+    window.__LUATOOLS_LOADED__ = true;
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.5";
+  }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
+  const FALLBACK_PLUGIN_VERSION = "9.1.5";
+
+  function getPluginVersionText() {
+    try {
+      if (
+        window.__LuaToolsSettings &&
+        window.__LuaToolsSettings.pluginVersion
+      ) {
+        return String(window.__LuaToolsSettings.pluginVersion);
+      }
+      if (window.__LUATOOLS_RUNTIME_VERSION__) {
+        return String(window.__LUATOOLS_RUNTIME_VERSION__);
+      }
+    } catch (_) {}
+    return FALLBACK_PLUGIN_VERSION;
+  }
 
   function getDisplayBrand() {
     try {
@@ -990,7 +1015,10 @@
       typeof Millennium === "undefined" ||
       typeof Millennium.callServerMethod !== "function"
     ) {
-      return Promise.resolve(null);
+      return Promise.resolve({
+        success: false,
+        error: lt("LuaTools backend unavailable"),
+      });
     }
     return Millennium.callServerMethod("luatools", "CheckForFixes", {
       appid: appid,
@@ -998,11 +1026,21 @@
     })
       .then(function (res) {
         const payload = typeof res === "string" ? JSON.parse(res) : res;
-        return payload && payload.success ? payload : null;
+        if (payload && typeof payload === "object") {
+          return payload;
+        }
+        return {
+          success: false,
+          error: lt("Failed to check for fixes."),
+        };
       })
       .catch(function (err) {
         console.warn("[LuaTools] Failed to fetch fixes", err);
-        return null;
+        return {
+          success: false,
+          error:
+            (err && err.message) || lt("Error checking for fixes"),
+        };
       });
   }
 
@@ -1564,6 +1602,23 @@
         [data-steamdb-buttons] a[href*="steamcommunity.com/app/"] {
           display: none !important;
         }
+        html.luatools-fa-failed i.fa-solid::before { font-style: normal; font-weight: 700; }
+        html.luatools-fa-failed i.fa-xmark::before { content: "✕"; }
+        html.luatools-fa-failed i.fa-gear::before { content: "⚙"; }
+        html.luatools-fa-failed i.fa-arrow-left::before { content: "←"; }
+        html.luatools-fa-failed i.fa-trash::before,
+        html.luatools-fa-failed i.fa-trash-can::before { content: "🗑"; }
+        html.luatools-fa-failed i.fa-floppy-disk::before { content: "💾"; }
+        html.luatools-fa-failed i.fa-copy::before { content: "📋"; }
+        html.luatools-fa-failed i.fa-wrench::before { content: "🔧"; }
+        html.luatools-fa-failed i.fa-plug::before { content: "🔌"; }
+        html.luatools-fa-failed i.fa-check::before,
+        html.luatools-fa-failed i.fa-circle-check::before { content: "✓"; }
+        html.luatools-fa-failed i.fa-circle-xmark::before { content: "✕"; }
+        html.luatools-fa-failed i.fa-circle-info::before { content: "ℹ"; }
+        html.luatools-fa-failed i.fa-spinner::before { content: "⟳"; }
+        html.luatools-fa-failed i.fa-magnifying-glass::before { content: "🔍"; }
+        html.luatools-fa-failed i.fa-shield-halved::before { content: "🛡"; }
       `;
 
     try {
@@ -1596,8 +1651,16 @@
         "sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA==";
       link.crossOrigin = "anonymous";
       link.referrerPolicy = "no-referrer";
+      link.onerror = function () {
+        if (document.documentElement && document.documentElement.classList) {
+          document.documentElement.classList.add("luatools-fa-failed");
+        }
+      };
       appendToStyleRoot(link);
     } catch (err) {
+      if (document.documentElement && document.documentElement.classList) {
+        document.documentElement.classList.add("luatools-fa-failed");
+      }
       backendLog("LuaTools: Font Awesome injection failed: " + err);
     }
   }
@@ -1863,8 +1926,12 @@
         applySteamAvatar(titleIcon);
         const titleText = document.createElement("span");
         titleText.textContent = t("menu.title", "LuaTools · Menu");
+        const menuVersionBadge = document.createElement("span");
+        menuVersionBadge.style.cssText = `font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:rgba(${colors.rgbString},0.14);border:1px solid ${colors.borderRgba};color:${colors.accent};`;
+        menuVersionBadge.textContent = "v" + getPluginVersionText();
         title.appendChild(titleIcon);
         title.appendChild(titleText);
+        title.appendChild(menuVersionBadge);
 
         const iconButtons = document.createElement("div");
         iconButtons.style.cssText = "display:flex;gap:12px;";
@@ -2813,60 +2880,149 @@
       return btn;
     }
 
+    const openFixesWebsite = function (targetUrl) {
+      const url = targetUrl || "https://lua.tools/fixes";
+      try {
+        Promise.resolve(
+          Millennium.callServerMethod("luatools", "OpenExternalUrl", {
+            url: url,
+            contentScriptQuery: "",
+          }),
+        )
+          .then(function (res) {
+            const payload = typeof res === "string" ? JSON.parse(res) : res;
+            if (!payload || payload.success !== true) {
+              throw new Error((payload && payload.error) || "OpenExternalUrl failed");
+            }
+          })
+          .catch(function (err) {
+            backendLog("LuaTools: OpenExternalUrl failed: " + err);
+            ShowLuaToolsAlert(
+              getDisplayBrand(),
+              t("fixes.requiresAuth", "This fix requires signing in on lua.tools/fixes") +
+                "\n" +
+                url,
+            );
+          });
+      } catch (err) {
+        ShowLuaToolsAlert(getDisplayBrand(), url);
+      }
+    };
+
+    const warnNotInstalled = function () {
+      ShowLuaToolsAlert(
+        getDisplayBrand(),
+        t("menu.error.notInstalled", "Game is not installed"),
+      );
+    };
+
     // left thing in fixes modal
-    const genericStatus = data && data.genericFix ? data.genericFix.status : 0;
+    const genericObj = data && data.genericFix ? data.genericFix : {};
+    const genericStatus = genericObj.status || 0;
+    const genericRequiresAuth = genericStatus === 200 && !!genericObj.requiresAuth;
     const genericSection = createFixButton(
       lt("Generic Fix"),
-      genericStatus === 200 ? lt("Apply") : lt("No generic fix"),
-      genericStatus === 200 ? "fa-check" : "fa-circle-xmark",
+      genericRequiresAuth
+        ? t("Open Fixes Page", "Open Fixes Page")
+        : genericStatus === 200
+          ? lt("Apply")
+          : lt("No generic fix"),
+      genericRequiresAuth
+        ? "fa-arrow-up-right-from-square"
+        : genericStatus === 200
+          ? "fa-check"
+          : "fa-circle-xmark",
       genericStatus === 200 ? true : false,
       function (e) {
         e.preventDefault();
-        if (genericStatus === 200 && isGameInstalled) {
-          const genericUrl =
-            "https://files.luatools.work/GameBypasses/" + data.appid + ".zip";
-          applyFix(
-            data.appid,
-            genericUrl,
-            lt("Generic Fix"),
-            data.gameName,
-            overlay,
-          );
+        if (genericStatus !== 200) {
+          ShowLuaToolsAlert(getDisplayBrand(), lt("No generic fix"));
+          return;
         }
+        if (genericRequiresAuth) {
+          openFixesWebsite(genericObj.url || "https://lua.tools/fixes");
+          return;
+        }
+        if (!isGameInstalled) {
+          warnNotInstalled();
+          return;
+        }
+        const genericUrl =
+          genericObj.url ||
+          "https://files.luatools.work/GameBypasses/" + data.appid + ".zip";
+        applyFix(
+          data.appid,
+          genericUrl,
+          lt("Generic Fix"),
+          data.gameName,
+          overlay,
+        );
       },
     );
+    if (genericRequiresAuth) {
+      genericSection.title = t(
+        "fixes.requiresAuth",
+        "This fix requires signing in on lua.tools/fixes",
+      );
+    }
     columnsContainer.appendChild(genericSection);
 
-    if (!isGameInstalled) {
+    if (!isGameInstalled && !genericRequiresAuth) {
       genericSection.style.opacity = "0.5";
       genericSection.style.cursor = "not-allowed";
     }
 
-    const onlineStatus = data && data.onlineFix ? data.onlineFix.status : 0;
+    const onlineObj = data && data.onlineFix ? data.onlineFix : {};
+    const onlineStatus = onlineObj.status || 0;
+    const onlineRequiresAuth = onlineStatus === 200 && !!onlineObj.requiresAuth;
     const onlineSection = createFixButton(
       lt("Online Fix"),
-      onlineStatus === 200 ? lt("Apply") : lt("No online-fix"),
-      onlineStatus === 200 ? "fa-check" : "fa-circle-xmark",
+      onlineRequiresAuth
+        ? t("Open Fixes Page", "Open Fixes Page")
+        : onlineStatus === 200
+          ? lt("Apply")
+          : lt("No online-fix"),
+      onlineRequiresAuth
+        ? "fa-arrow-up-right-from-square"
+        : onlineStatus === 200
+          ? "fa-check"
+          : "fa-circle-xmark",
       onlineStatus === 200 ? true : false,
       function (e) {
         e.preventDefault();
-        if (onlineStatus === 200 && isGameInstalled) {
-          const onlineUrl =
-            (data.onlineFix && data.onlineFix.url) ||
-            "https://files.luatools.work/OnlineFix1/" + data.appid + ".zip";
-          applyFix(
-            data.appid,
-            onlineUrl,
-            lt("Online Fix"),
-            data.gameName,
-            overlay,
-          );
+        if (onlineStatus !== 200) {
+          ShowLuaToolsAlert(getDisplayBrand(), lt("No online-fix"));
+          return;
         }
+        if (onlineRequiresAuth) {
+          openFixesWebsite(onlineObj.url || "https://lua.tools/fixes");
+          return;
+        }
+        if (!isGameInstalled) {
+          warnNotInstalled();
+          return;
+        }
+        const onlineUrl =
+          onlineObj.url ||
+          "https://files.luatools.work/OnlineFix1/" + data.appid + ".zip";
+        applyFix(
+          data.appid,
+          onlineUrl,
+          lt("Online Fix"),
+          data.gameName,
+          overlay,
+        );
       },
     );
+    if (onlineRequiresAuth) {
+      onlineSection.title = t(
+        "fixes.requiresAuth",
+        "This fix requires signing in on lua.tools/fixes",
+      );
+    }
     columnsContainer.appendChild(onlineSection);
 
-    if (!isGameInstalled) {
+    if (!isGameInstalled && !onlineRequiresAuth) {
       onlineSection.style.opacity = "0.5";
       onlineSection.style.cursor = "not-allowed";
     }
@@ -2877,17 +3033,19 @@
       null, // default blue button
       function (e) {
         e.preventDefault();
-        if (isGameInstalled) {
-          const downloadUrl =
-            "https://github.com/madoiscool/lt_api_links/releases/download/unsteam/Win64.zip";
-          applyFix(
-            data.appid,
-            downloadUrl,
-            lt("Online Fix (Unsteam)"),
-            data.gameName,
-            overlay,
-          );
+        if (!isGameInstalled) {
+          warnNotInstalled();
+          return;
         }
+        const downloadUrl =
+          "https://github.com/madoiscool/lt_api_links/releases/download/unsteam/Win64.zip";
+        applyFix(
+          data.appid,
+          downloadUrl,
+          lt("Online Fix (Unsteam)"),
+          data.gameName,
+          overlay,
+        );
       },
     );
     columnsContainer.appendChild(aioSection);
@@ -2903,23 +3061,25 @@
       null, // ^^
       function (e) {
         e.preventDefault();
-        if (isGameInstalled) {
-          try {
-            overlay.remove();
-          } catch (_) {}
-          showLuaToolsConfirm(
-            "LuaTools",
-            lt(
-              "Are you sure you want to un-fix? This will remove fix files and verify game files.",
-            ),
-            function () {
-              startUnfix(data.appid);
-            },
-            function () {
-              showFixesResultsPopup(data, isGameInstalled);
-            },
-          );
+        if (!isGameInstalled) {
+          warnNotInstalled();
+          return;
         }
+        try {
+          overlay.remove();
+        } catch (_) {}
+        showLuaToolsConfirm(
+          "LuaTools",
+          lt(
+            "Are you sure you want to un-fix? This will remove fix files and verify game files.",
+          ),
+          function () {
+            startUnfix(data.appid);
+          },
+          function () {
+            showFixesResultsPopup(data, isGameInstalled);
+          },
+        );
       },
     );
     columnsContainer.appendChild(unfixSection);
@@ -2933,17 +3093,28 @@
     gameHeader.appendChild(gameName);
     contentContainer.appendChild(gameHeader);
 
-    contentContainer.appendChild(columnsContainer);
-
     if (!isGameInstalled) {
       const notInstalledWarning = document.createElement("div");
       notInstalledWarning.style.cssText =
-        "margin-top: 16px; padding: 12px; background: rgba(255, 193, 7, 0.1); border: 1px solid rgba(255, 193, 7, 0.3); border-radius: 6px; color: #ffc107; font-size: 13px; text-align: center;";
+        "margin-bottom: 14px; padding: 12px; background: rgba(255, 193, 7, 0.1); border: 1px solid rgba(255, 193, 7, 0.3); border-radius: 6px; color: #ffc107; font-size: 13px; text-align: center;";
       notInstalledWarning.innerHTML =
         '<i class="fa-solid fa-circle-info" style="margin-right: 8px;"></i>' +
         t("menu.error.notInstalled", "Game is not installed");
       contentContainer.appendChild(notInstalledWarning);
     }
+
+    if (genericRequiresAuth || onlineRequiresAuth) {
+      const authNote = document.createElement("div");
+      authNote.style.cssText =
+        "margin-bottom: 12px; padding: 10px 12px; background: rgba(102, 192, 244, 0.1); border: 1px solid rgba(102, 192, 244, 0.3); border-radius: 6px; color: #c7d5e0; font-size: 12px; text-align: center;";
+      authNote.textContent = t(
+        "fixes.requiresAuth",
+        "This fix requires signing in on lua.tools/fixes",
+      );
+      contentContainer.appendChild(authNote);
+    }
+
+    contentContainer.appendChild(columnsContainer);
 
     body.appendChild(contentContainer);
 
@@ -3188,7 +3359,16 @@
                   errorKey.startsWith("common."))
                   ? t(errorKey)
                   : errorKey || lt("Failed to start fix download");
-              ShowLuaToolsAlert("LuaTools", errorMsg);
+              if (isLicenseErrorPayload(payload, errorMsg)) {
+                showLuaToolsAlert(getDisplayBrand(), errorMsg, null, {
+                  label: t("Open Settings", "Open Settings"),
+                  onClick: function () {
+                    showSettingsManagerPopup(false, null);
+                  },
+                });
+              } else {
+                ShowLuaToolsAlert("LuaTools", errorMsg);
+              }
             }
           } catch (err) {
             backendLog("LuaTools: ApplyGameFix response error: " + err);
@@ -3666,6 +3846,10 @@
       }
       const config = {
         schemaVersion: payload.schemaVersion || 0,
+        pluginVersion:
+          payload && payload.pluginVersion
+            ? String(payload.pluginVersion)
+            : getPluginVersionText(),
         schema: Array.isArray(payload.schema) ? payload.schema : [],
         values:
           payload && payload.values && typeof payload.values === "object"
@@ -3746,8 +3930,15 @@
 
     const title = document.createElement("div");
     const settingsTitleColors = getThemeColors();
-    title.style.cssText = `font-size:22px;color:${settingsTitleColors.text};font-weight:600;`;
-    title.textContent = t("settings.title", "LuaTools · Settings");
+    title.style.cssText = `display:flex;align-items:center;gap:10px;font-size:22px;color:${settingsTitleColors.text};font-weight:600;`;
+    const titleLabel = document.createElement("span");
+    titleLabel.textContent = t("settings.title", "LuaTools · Settings");
+    const settingsVersionBadge = document.createElement("span");
+    settingsVersionBadge.id = "lt-settings-version-badge";
+    settingsVersionBadge.style.cssText = `font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:rgba(${settingsTitleColors.rgbString},0.14);border:1px solid ${settingsTitleColors.borderRgba};color:${settingsTitleColors.accent};`;
+    settingsVersionBadge.textContent = "v" + getPluginVersionText();
+    title.appendChild(titleLabel);
+    title.appendChild(settingsVersionBadge);
 
     const iconButtons = document.createElement("div");
     iconButtons.style.cssText = "display:flex;gap:12px;";
@@ -4036,8 +4227,288 @@
       "#luatools-content-wrap::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.25); }";
     modal.appendChild(scrollbarStyle);
 
+    function copyTextViaTextarea(value) {
+      return new Promise(function (resolve, reject) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = value;
+          ta.setAttribute("readonly", "readonly");
+          ta.style.cssText =
+            "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+          (document.body || document.documentElement).appendChild(ta);
+          ta.select();
+          ta.setSelectionRange(0, value.length);
+          const ok =
+            typeof document.execCommand === "function" &&
+            document.execCommand("copy");
+          ta.remove();
+          if (ok) resolve(true);
+          else reject(new Error("Clipboard unavailable"));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    }
+
+    function copyDiagnosticsToClipboard(text) {
+      const value = String(text || "");
+      if (!value) return Promise.reject(new Error("Empty diagnostics"));
+      if (
+        typeof navigator !== "undefined" &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
+        return navigator.clipboard.writeText(value).catch(function () {
+          return copyTextViaTextarea(value);
+        });
+      }
+      return copyTextViaTextarea(value);
+    }
+
+    const diagState = {
+      loading: true,
+      data: null,
+      error: "",
+    };
+
+    function buildFallbackDiagnosticsText() {
+      const pVer = getPluginVersionText();
+      const rtVer = window.__LUATOOLS_RUNTIME_VERSION__ || "?";
+      return [
+        "LuaTools Client Diagnostics",
+        "PluginVersion: " + pVer,
+        "RuntimeVersion: " + rtVer,
+        "Mode: " + (window.__LUATOOLS_IS_BIG_PICTURE__ ? "BigPicture" : "Desktop"),
+        "URL: " + String(window.location.href || ""),
+      ].join("\n");
+    }
+
+    function ensureDiagnosticsCard() {
+      let card = contentWrap.querySelector("#lt-settings-diagnostics-card");
+      const c = getThemeColors();
+      if (!card) {
+        card = document.createElement("div");
+        card.id = "lt-settings-diagnostics-card";
+        const statusLine = contentWrap.querySelector(".luatools-settings-status");
+        if (statusLine && statusLine.nextSibling) {
+          contentWrap.insertBefore(card, statusLine.nextSibling);
+        } else if (statusLine) {
+          contentWrap.appendChild(card);
+        } else {
+          contentWrap.insertBefore(card, contentWrap.firstChild);
+        }
+      }
+      card.style.cssText = `margin-bottom:16px;padding:14px 16px;background:rgba(${c.rgbString},0.05);border:1px solid ${c.border};border-radius:10px;`;
+      card.innerHTML = "";
+
+      const topRow = document.createElement("div");
+      topRow.style.cssText =
+        "display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;";
+
+      const heading = document.createElement("div");
+      heading.style.cssText = `font-size:14px;font-weight:600;color:${c.text};display:flex;align-items:center;gap:8px;`;
+      heading.innerHTML =
+        `<i class="fa-solid fa-shield-halved" style="color:${c.accent};"></i><span>` +
+        t("diagnostics.title", "System & BetterSteamTools Status") +
+        "</span>";
+
+      const copyBtn = document.createElement("a");
+      copyBtn.id = "lt-settings-copy-diag";
+      copyBtn.href = "#";
+      copyBtn.className = "Focusable";
+      copyBtn.tabIndex = 0;
+      copyBtn.style.cssText = `display:inline-flex;align-items:center;gap:6px;padding:6px 12px;background:rgba(${c.rgbString},0.14);border:1px solid ${c.borderRgba};border-radius:8px;color:${c.text};font-size:12px;font-weight:600;text-decoration:none;cursor:pointer;transition:all 0.2s ease;`;
+      const copyDefaultHtml =
+        '<i class="fa-solid fa-copy"></i><span>' +
+        t("diagnostics.copy", "Copy Diagnostics") +
+        "</span>";
+      copyBtn.innerHTML = copyDefaultHtml;
+      copyBtn.onclick = function (e) {
+        e.preventDefault();
+        const textToCopy =
+          (diagState.data && diagState.data.summaryText) ||
+          buildFallbackDiagnosticsText();
+        copyDiagnosticsToClipboard(textToCopy)
+          .then(function () {
+            const okLabel = t("diagnostics.copied", "Diagnostics copied");
+            copyBtn.innerHTML =
+              '<i class="fa-solid fa-check"></i><span>' + okLabel + "</span>";
+            setStatus(okLabel, "#8bc34a");
+            setTimeout(function () {
+              if (copyBtn.isConnected) copyBtn.innerHTML = copyDefaultHtml;
+            }, 2500);
+          })
+          .catch(function () {
+            const failLabel = t(
+              "diagnostics.copyFailed",
+              "Could not copy diagnostics",
+            );
+            setStatus(failLabel, "#ff5c5c");
+          });
+      };
+
+      topRow.appendChild(heading);
+      topRow.appendChild(copyBtn);
+      card.appendChild(topRow);
+
+      const badgesRow = document.createElement("div");
+      badgesRow.style.cssText =
+        "display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;";
+
+      function makeBadge(label, tone) {
+        const span = document.createElement("span");
+        const palette =
+          tone === "ok"
+            ? "background:rgba(92,184,92,0.14);color:#7ce07c;border:1px solid rgba(92,184,92,0.35);"
+            : tone === "warn"
+              ? "background:rgba(255,193,7,0.14);color:#ffd54f;border:1px solid rgba(255,193,7,0.35);"
+              : tone === "bad"
+                ? "background:rgba(255,92,92,0.14);color:#ff7b7b;border:1px solid rgba(255,92,92,0.35);"
+                : `background:rgba(${c.rgbString},0.1);color:${c.textSecondary};border:1px solid ${c.borderRgba};`;
+        span.style.cssText =
+          "display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;font-weight:500;" +
+          palette;
+        span.textContent = label;
+        return span;
+      }
+
+      if (diagState.loading) {
+        badgesRow.appendChild(
+          makeBadge(
+            t("diagnostics.loading", "Checking system health..."),
+            "info",
+          ),
+        );
+      } else if (!diagState.data) {
+        badgesRow.appendChild(
+          makeBadge(
+            diagState.error ||
+              t("diagnostics.unavailable", "Diagnostics unavailable"),
+            "warn",
+          ),
+        );
+        badgesRow.appendChild(makeBadge("v" + getPluginVersionText(), "info"));
+      } else {
+        const d = diagState.data;
+        const pVer = d.pluginVersion || getPluginVersionText();
+        const mVer = d.millenniumVersion ? " · " + d.millenniumVersion : "";
+        badgesRow.appendChild(makeBadge("Akram's v" + pVer + mVer, "info"));
+
+        if (
+          window.__LUATOOLS_RUNTIME_VERSION__ &&
+          d.pluginVersion &&
+          window.__LUATOOLS_RUNTIME_VERSION__ !== d.pluginVersion
+        ) {
+          badgesRow.appendChild(
+            makeBadge(
+              "WebKit v" +
+                window.__LUATOOLS_RUNTIME_VERSION__ +
+                " ≠ v" +
+                d.pluginVersion,
+              "warn",
+            ),
+          );
+        }
+
+        const lic = d.license || {};
+        const licText = lic.active
+          ? t("diagnostics.license.active", "License active")
+          : t("diagnostics.license.inactive", "License inactive") +
+            (lic.reason ? " (" + lic.reason + ")" : "");
+        badgesRow.appendChild(makeBadge(licText, lic.active ? "ok" : "bad"));
+
+        const bst = d.betterSteamTools || {};
+        const hasLegacy =
+          Array.isArray(bst.legacyDlls) && bst.legacyDlls.length > 0;
+        let bstText = t("diagnostics.bst.healthy", "BetterSteamTools ready");
+        let bstTone = "ok";
+        if (!bst.healthy) {
+          if (hasLegacy) {
+            bstText =
+              t(
+                "diagnostics.bst.legacyConflict",
+                "Legacy loader conflict (winmm.dll / hid.dll)",
+              ) +
+              " [" +
+              bst.legacyDlls.join(", ") +
+              "]";
+            bstTone = "warn";
+          } else {
+            const missBits = [];
+            if (!bst.dllExists) missBits.push("OpenSteamTool.dll");
+            if (!bst.hasLoader) missBits.push("xinput1_4/dwmapi");
+            if (bst.tomlStatus && bst.tomlStatus !== "ok")
+              missBits.push("toml:" + bst.tomlStatus);
+            bstText =
+              t(
+                "diagnostics.bst.missing",
+                "BetterSteamTools missing or incomplete",
+              ) + (missBits.length ? " (" + missBits.join(", ") + ")" : "");
+            bstTone = "bad";
+          }
+        }
+        badgesRow.appendChild(makeBadge(bstText, bstTone));
+
+        if (Number(d.tempDlStaleCount) > 0) {
+          badgesRow.appendChild(
+            makeBadge("temp_dl: " + d.tempDlStaleCount, "warn"),
+          );
+        }
+      }
+
+      card.appendChild(badgesRow);
+      if (window.GamepadNav) window.GamepadNav.scanElements();
+    }
+
+    function loadDiagnosticsSummary() {
+      if (
+        typeof Millennium === "undefined" ||
+        typeof Millennium.callServerMethod !== "function"
+      ) {
+        diagState.loading = false;
+        diagState.data = null;
+        diagState.error = t("diagnostics.unavailable", "Diagnostics unavailable");
+        if (overlay.isConnected) ensureDiagnosticsCard();
+        return;
+      }
+      diagState.loading = true;
+      if (overlay.isConnected) ensureDiagnosticsCard();
+      Promise.resolve(
+        Millennium.callServerMethod("luatools", "GetDiagnosticsSummary", {
+          contentScriptQuery: "",
+        }),
+      )
+        .then(function (res) {
+          const payload = typeof res === "string" ? JSON.parse(res) : res;
+          diagState.loading = false;
+          if (payload && payload.success) {
+            diagState.data = payload;
+            diagState.error = "";
+            if (payload.pluginVersion && settingsVersionBadge) {
+              settingsVersionBadge.textContent = "v" + payload.pluginVersion;
+            }
+          } else {
+            diagState.data = null;
+            diagState.error =
+              (payload && payload.error) ||
+              t("diagnostics.unavailable", "Diagnostics unavailable");
+          }
+          if (overlay.isConnected) ensureDiagnosticsCard();
+        })
+        .catch(function () {
+          diagState.loading = false;
+          diagState.data = null;
+          diagState.error = t(
+            "diagnostics.unavailable",
+            "Diagnostics unavailable",
+          );
+          if (overlay.isConnected) ensureDiagnosticsCard();
+        });
+    }
+
     function applyStaticTranslations() {
-      title.textContent = t("settings.title", "LuaTools · Settings");
+      titleLabel.textContent = t("settings.title", "LuaTools · Settings");
+      settingsVersionBadge.textContent = "v" + getPluginVersionText();
       saveBtn.title = t("settings.save", "Save Settings");
       backBtn.title = t("Back", "Back");
       closeIconBtn.title = t("settings.close", "Close");
@@ -4177,6 +4648,7 @@
 
     function renderSettings() {
       contentWrap.innerHTML = "";
+      ensureDiagnosticsCard();
       if (
         !state.config ||
         !Array.isArray(state.config.schema) ||
@@ -4943,11 +5415,13 @@
                 const response =
                   typeof res === "string" ? JSON.parse(res) : res;
                 if (!response || !response.success) {
-                  alert(
+                  ShowLuaToolsAlert(
+                    getDisplayBrand(),
                     t(
                       "settings.installedFixes.deleteError",
                       "Failed to remove fix.",
-                    ),
+                    ) +
+                      (response && response.error ? "\n" + response.error : ""),
                   );
                   fixDeleteBtn.dataset.busy = "0";
                   fixDeleteBtn.style.opacity = "1";
@@ -4962,7 +5436,8 @@
                 pollUnfixStatus(fix.appid, itemEl, fixDeleteBtn, container);
               })
               .catch(function (err) {
-                alert(
+                ShowLuaToolsAlert(
+                  getDisplayBrand(),
                   t(
                     "settings.installedFixes.deleteError",
                     "Failed to remove fix.",
@@ -4991,7 +5466,8 @@
 
       function checkStatus() {
         if (pollCount >= maxPolls) {
-          alert(
+          ShowLuaToolsAlert(
+            getDisplayBrand(),
             t("settings.installedFixes.deleteError", "Failed to remove fix.") +
               " (Timeout)",
           );
@@ -5048,7 +5524,8 @@
               status === "failed" ||
               (status === "done" && !state.success)
             ) {
-              alert(
+              ShowLuaToolsAlert(
+                getDisplayBrand(),
                 t(
                   "settings.installedFixes.deleteError",
                   "Failed to remove fix.",
@@ -5100,7 +5577,7 @@
         .then(function(res) {
           const payload = typeof res === "string" ? JSON.parse(res) : res;
           if (!payload || !payload.success || !Array.isArray(payload.apis)) {
-            alert("Payload error in GetAllApis: " + JSON.stringify(payload));
+            ShowLuaToolsAlert(getDisplayBrand(), t("settings.apiToggles.error", "Failed to load APIs.") + (payload && payload.error ? "\n" + payload.error : ""));
             listEl.innerHTML = `<div style="color:#ff5c5c;font-size:13px;padding:10px;">${t("settings.apiToggles.error", "Failed to load APIs.")}</div>`;
             return;
           }
@@ -5148,10 +5625,10 @@
                   .then(function(r) {
                     const rp = typeof r === "string" ? JSON.parse(r) : r;
                     if (!rp || !rp.success) {
-                        alert("ReorderApis Failed: " + JSON.stringify(rp));
+                        ShowLuaToolsAlert(getDisplayBrand(), "ReorderApis Failed: " + ((rp && rp.error) || JSON.stringify(rp)));
                     }
                   })
-                  .catch(function(err){ alert("ReorderApis Error: " + err); });
+                  .catch(function(err){ ShowLuaToolsAlert(getDisplayBrand(), "ReorderApis Error: " + err); });
             });
             row.addEventListener('dragover', function(e) {
                 e.preventDefault();
@@ -5274,13 +5751,13 @@
                 .then(function(r) {
                   const rp = typeof r === "string" ? JSON.parse(r) : r;
                   if (!rp || !rp.success) {
-                    alert("ToggleApi Failed: " + JSON.stringify(rp));
+                    ShowLuaToolsAlert(getDisplayBrand(), "ToggleApi Failed: " + ((rp && rp.error) || JSON.stringify(rp)));
                     pill.dataset.enabled = nowEnabled ? "0" : "1";
                     pill.style.background = nowEnabled ? "rgba(255,255,255,0.15)" : getThemeColors().accent;
                     knob.style.left = nowEnabled ? "3px" : "22px";
                   }
                 }).catch(function(err) {
-                  alert("ToggleApi Error: " + err);
+                  ShowLuaToolsAlert(getDisplayBrand(), "ToggleApi Error: " + err);
                   pill.dataset.enabled = nowEnabled ? "0" : "1";
                   pill.style.background = nowEnabled ? "rgba(255,255,255,0.15)" : getThemeColors().accent;
                   knob.style.left = nowEnabled ? "3px" : "22px";
@@ -5314,12 +5791,12 @@
                     row.style.transform = "translateX(10px)";
                     setTimeout(function() { row.remove(); }, 200);
                   } else {
-                    alert("RemoveApi Failed: " + JSON.stringify(rp));
+                    ShowLuaToolsAlert(getDisplayBrand(), "RemoveApi Failed: " + ((rp && rp.error) || JSON.stringify(rp)));
                     delBtn.dataset.busy = "0";
                     delBtn.style.opacity = "1";
                   }
                 }).catch(function(err) {
-                  alert("RemoveApi Error: " + err);
+                  ShowLuaToolsAlert(getDisplayBrand(), "RemoveApi Error: " + err);
                   delBtn.dataset.busy = "0";
                   delBtn.style.opacity = "1";
                 });
@@ -5332,7 +5809,7 @@
 
         })
         .catch(function(err) {
-          alert("GetAllApis Catch Error: " + err);
+          ShowLuaToolsAlert(getDisplayBrand(), t("settings.apiToggles.error", "Failed to load APIs.") + (err && err.message ? "\n" + err.message : ""));
           listEl.innerHTML = `<div style="color:#ff5c5c;font-size:13px;padding:10px;">${t("settings.apiToggles.error", "Failed to load APIs.")}</div>`;
         });
     }
@@ -5595,11 +6072,13 @@
                 const response =
                   typeof res === "string" ? JSON.parse(res) : res;
                 if (!response || !response.success) {
-                  alert(
+                  ShowLuaToolsAlert(
+                    getDisplayBrand(),
                     t(
                       "settings.installedLua.deleteError",
                       "Failed to remove Lua script.",
-                    ),
+                    ) +
+                      (response && response.error ? "\n" + response.error : ""),
                   );
                   luaDeleteBtn.dataset.busy = "0";
                   luaDeleteBtn.style.opacity = "1";
@@ -5624,7 +6103,8 @@
                 }, 300);
               })
               .catch(function (err) {
-                alert(
+                ShowLuaToolsAlert(
+                  getDisplayBrand(),
                   t(
                     "settings.installedLua.deleteError",
                     "Failed to remove Lua script.",
@@ -5658,11 +6138,13 @@
         '<div style="padding:20px;color:#c7d5e0;">' +
         t("common.status.loading", "Loading...") +
         "</div>";
+      loadDiagnosticsSummary();
 
       return fetchSettingsConfig(force)
         .then(function (config) {
           state.config = {
             schemaVersion: config.schemaVersion,
+            pluginVersion: config.pluginVersion,
             schema: Array.isArray(config.schema) ? config.schema : [],
             values: initialiseSettingsDraft(config),
             language: config.language,
@@ -5680,6 +6162,7 @@
               : t("settings.error", "Failed to load settings.");
           contentWrap.innerHTML =
             '<div style="padding:20px;color:#ff5c5c;">' + message + "</div>";
+          ensureDiagnosticsCard();
           setStatus(
             t("common.status.error", "Error") + ": " + message,
             "#ff5c5c",
@@ -5835,6 +6318,7 @@
           }
 
           renderSettings();
+          loadDiagnosticsSummary();
           setStatus(
             t("settings.saveSuccess", "Settings saved successfully."),
             "#8bc34a",
@@ -5899,8 +6383,28 @@
     } catch (_) {}
   }
 
+  function isLicenseErrorPayload(payload, message) {
+    try {
+      const code =
+        payload && typeof payload.errorCode === "string"
+          ? payload.errorCode
+          : "";
+      if (code.toLowerCase().startsWith("license_")) return true;
+      const msg = String(
+        message || (payload && payload.error) || "",
+      ).toLowerCase();
+      return (
+        msg.includes("license:") ||
+        msg.includes("كود التفعيل") ||
+        msg.includes("الإضافة مقفلة")
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   // Custom modern alert dialog
-  function showLuaToolsAlert(title, message, onClose) {
+  function showLuaToolsAlert(title, message, onClose, actionOption) {
     if (document.querySelector(".luatools-alert-overlay")) return;
 
     ensureLuaToolsStyles();
@@ -5926,15 +6430,40 @@
     titleEl.textContent = displayBrandText(String(title || getDisplayBrand()));
 
     const messageEl = document.createElement("div");
-    messageEl.style.cssText = `font-size:14px;line-height:1.6;margin-bottom:24px;color:${alertModalColors.textSecondary};text-align:center;`;
+    messageEl.style.cssText = `font-size:14px;line-height:1.6;margin-bottom:24px;color:${alertModalColors.textSecondary};text-align:center;white-space:pre-line;`;
     messageEl.textContent = displayBrandText(String(message || ""));
 
     const btnRow = document.createElement("div");
-    btnRow.style.cssText = "display:flex;justify-content:center;";
+    btnRow.style.cssText = "display:flex;gap:10px;justify-content:center;flex-wrap:wrap;";
+
+    if (
+      actionOption &&
+      typeof actionOption.onClick === "function" &&
+      actionOption.label
+    ) {
+      const actionBtn = document.createElement("a");
+      actionBtn.href = "#";
+      actionBtn.className = "luatools-btn primary Focusable";
+      actionBtn.tabIndex = 0;
+      actionBtn.style.cssText =
+        "min-width:140px;display:flex;align-items:center;justify-content:center;text-align:center;";
+      actionBtn.innerHTML = `<span>${String(actionOption.label)}</span>`;
+      actionBtn.onclick = function (e) {
+        e.preventDefault();
+        overlay.remove();
+        try {
+          actionOption.onClick();
+        } catch (_) {}
+      };
+      btnRow.appendChild(actionBtn);
+    }
 
     const okBtn = document.createElement("a");
     okBtn.href = "#";
-    okBtn.className = "luatools-btn primary Focusable";
+    okBtn.className =
+      actionOption && actionOption.label
+        ? "luatools-btn Focusable"
+        : "luatools-btn primary Focusable";
     okBtn.tabIndex = 0;
     okBtn.setAttribute("data-lt-close", "1");
     okBtn.style.cssText =
@@ -5965,7 +6494,7 @@
       }
     });
 
-    document.body.appendChild(overlay);
+    (document.body || document.documentElement).appendChild(overlay);
 
     // Re-scan elements for gamepad navigation
     setTimeout(function () {
@@ -6715,13 +7244,27 @@
           ? SteamClient.BrowserView
           : null;
       if (browserView && typeof browserView.PostMessageToParent === "function") {
-        browserView.PostMessageToParent(
+        const postResult = browserView.PostMessageToParent(
           POST_ADD_INSTALL_CHANNEL,
           JSON.stringify({ type: "open_install", appid: normalizedAppid }),
         );
+        if (postResult === false) {
+          lastPostAddInstallAppId = "";
+          throw new Error("PostMessageToParent returned false");
+        }
+        if (postResult && typeof postResult.catch === "function") {
+          postResult.catch(function (err) {
+            backendLog("Steam install bridge async failure: " + err);
+            lastPostAddInstallAppId = "";
+            try {
+              window.location.href = "steam://install/" + normalizedAppid;
+            } catch (_) {}
+          });
+        }
         return true;
       }
     } catch (error) {
+      lastPostAddInstallAppId = "";
       backendLog("Steam install bridge unavailable: " + error);
     }
 
@@ -8318,15 +8861,20 @@
         join_beta_unavailable: "This Steam client cannot switch branches from the current view.",
         join_beta_timeout: "Steam took too long to accept the branch change.",
         join_beta_failed: "Steam rejected the branch change.",
+        license_missing: "الإضافة مقفلة — أدخل كود التفعيل في الإعدادات.",
+        license_mismatch: "كود التفعيل لا يطابق هذا الجهاز.",
+        license_invalid: "صيغة كود التفعيل غير صحيحة.",
+        license_error: "تعذّر التحقق من التفعيل على هذا الجهاز.",
       };
       if (!normalized) return "";
-      return replaceMessageParams(
+      const translated = replaceMessageParams(
         t(
           "downgrade.errorCode." + normalized,
           fallbacks[normalized] || normalized.replace(/_/g, " "),
         ),
         params,
       );
+      return translated;
     }
 
     function payloadDetail(payload, state) {
@@ -8799,10 +9347,14 @@
               schedulePoll(800);
               return;
             }
-            throw new Error(
+            const errObj = new Error(
               payloadDetail(payload, stateFromPayload(payload)) ||
                 "StartDowngrade failed",
             );
+            if (isLicenseErrorPayload(payload, errObj.message)) {
+              errObj.isLicenseError = true;
+            }
+            throw errObj;
           }
           renderState(payload);
           if (active) schedulePoll(500);
@@ -8813,11 +9365,31 @@
           setFormDisabled(false);
           updateIdleStartButton();
           secondaryBtn.innerHTML = `<span>${lt("Close")}</span>`;
+          const errMsg = String((error && error.message) || error);
+          const isLicenseErr =
+            !!(error && error.isLicenseError) ||
+            isLicenseErrorPayload(null, errMsg);
           setError(
             t("downgrade.error.start", "Could not start downgrade") +
               ": " +
-              String((error && error.message) || error),
+              errMsg,
           );
+          if (isLicenseErr) {
+            const settingsLink = document.createElement("a");
+            settingsLink.href = "#";
+            settingsLink.className = "luatools-btn primary Focusable";
+            settingsLink.tabIndex = 0;
+            settingsLink.style.cssText =
+              "display:inline-flex;margin-inline-start:10px;padding:4px 10px;font-size:12px;";
+            settingsLink.textContent = t("Open Settings", "Open Settings");
+            settingsLink.onclick = function (e) {
+              e.preventDefault();
+              closeModal();
+              showSettingsManagerPopup(false, null);
+            };
+            errorText.appendChild(settingsLink);
+            if (window.GamepadNav) window.GamepadNav.scanElements();
+          }
         });
     };
 
@@ -9346,16 +9918,26 @@
 
           return fetchFixes(appid).then(function (fixesData) {
             if (!btn.isConnected) return;
-            const hasFixes =
+            const hasFixes = !!(
               fixesData &&
+              fixesData.success &&
               ((fixesData.genericFix && fixesData.genericFix.status === 200) ||
-                (fixesData.onlineFix && fixesData.onlineFix.status === 200));
+                (fixesData.onlineFix && fixesData.onlineFix.status === 200))
+            );
             const showDenuvoPill = hasDenuvo && !hasFixes;
+            const activationWarn =
+              window.__LuaToolsActivationWarning &&
+              window.__LuaToolsActivationWarning.appid === String(appid)
+                ? window.__LuaToolsActivationWarning
+                : null;
 
             const cacheKey = JSON.stringify({
               d: gameData || "untested",
               showDenuvo: showDenuvoPill,
               hasFixes: hasFixes,
+              warn: activationWarn
+                ? activationWarn.have + "/" + activationWarn.need
+                : "",
             });
 
             if (pillsContainer.dataset.content === cacheKey) return;
@@ -9383,7 +9965,10 @@
               } else if (status === "unplayable") {
                 pill.classList.add("red");
                 pill.textContent = t("gameStatus.unplayable", "Unplayable");
-              } else if (status === "needs_fixes") {
+              } else if (gameData && status === "needs_fixes") {
+                pill.classList.add("yellow");
+                pill.textContent = t("gameStatus.needsFixes", "Needs fixes");
+              } else {
                 pill.classList.add("yellow");
                 pill.textContent = t("gameStatus.needsFixes", "Needs fixes");
               }
@@ -9404,10 +9989,124 @@
               pill.textContent = t("gameStatus.denuvo", "Denuvo");
               pillsContainer.appendChild(pill);
             }
+
+            if (activationWarn) {
+              const warnPill = document.createElement("span");
+              warnPill.className = "luatools-pill yellow";
+              const warnLabel = t(
+                "activation.partialWarning",
+                "Activation incomplete ({have}/{need}). Click to re-download.",
+              )
+                .replace("{have}", String(activationWarn.have))
+                .replace("{need}", String(activationWarn.need));
+              warnPill.textContent =
+                activationWarn.have + "/" + activationWarn.need;
+              warnPill.title = warnLabel;
+              btn.title = warnLabel;
+              btn.setAttribute("data-tooltip-text", warnLabel);
+              pillsContainer.appendChild(warnPill);
+            }
           });
         })
         .catch(function () {});
     } catch (_) {}
+  }
+
+  function renderActivationWarningBadge(container, appid, have, need) {
+    if (!container || !container.isConnected) return;
+    let badge = container.querySelector(".luatools-activation-warning");
+    if (!badge) {
+      badge = document.createElement("a");
+      badge.href = "#";
+      badge.className =
+        "btnv6_blue_hoverfade btn_medium luatools-activation-warning Focusable";
+      badge.tabIndex = 0;
+      badge.style.cssText =
+        "border:1px solid rgba(255,193,7,0.65);background:rgba(255,193,7,0.16);color:#ffd54f;";
+      container.insertBefore(badge, container.firstChild);
+    }
+    const warnText = t(
+      "activation.partialWarning",
+      "Activation incomplete ({have}/{need}). Click to re-download.",
+    )
+      .replace("{have}", String(have))
+      .replace("{need}", String(need));
+    badge.title = warnText;
+    badge.setAttribute("data-tooltip-text", warnText);
+    badge.setAttribute("data-appid", String(appid));
+    badge.innerHTML =
+      '<i class="fa-solid fa-circle-info" style="margin-inline-end:6px;"></i><span>' +
+      warnText +
+      "</span>";
+  }
+
+  function verifyExistingLuaActivation(appid, onAllowAdd, getTargetContainer) {
+    return Promise.resolve(
+      Millennium.callServerMethod(INTERNAL_PLUGIN_ID, "GetActivationChecks", {
+        appid: appid,
+        contentScriptQuery: "",
+      }),
+    )
+      .then(function (chkRes) {
+        if (getStoreAppId() !== appid) return;
+        const chk = typeof chkRes === "string" ? JSON.parse(chkRes) : chkRes;
+        const manifests =
+          chk && chk.success && chk.checks && chk.checks.manifests
+            ? chk.checks.manifests
+            : null;
+        const need = manifests ? Number(manifests.need) || 0 : 0;
+        const have = manifests ? Number(manifests.have) || 0 : 0;
+        if (
+          chk &&
+          chk.success &&
+          (!chk.installed || (need > 0 && have === 0))
+        ) {
+          window.__LuaToolsGameAdded = false;
+          window.__LuaToolsActivationWarning = {
+            appid: String(appid),
+            have: have,
+            need: need,
+          };
+          backendLog(
+            "LuaTools: existing lua missing manifests (" +
+              have +
+              "/" +
+              need +
+              "); keeping Add button visible",
+          );
+          onAllowAdd();
+          return;
+        }
+        window.__LuaToolsGameAdded = true;
+        if (need > 0 && have < need) {
+          window.__LuaToolsActivationWarning = {
+            appid: String(appid),
+            have: have,
+            need: need,
+          };
+          const container =
+            typeof getTargetContainer === "function"
+              ? getTargetContainer()
+              : null;
+          if (container) {
+            renderActivationWarningBadge(container, appid, have, need);
+          }
+        } else {
+          window.__LuaToolsActivationWarning = null;
+        }
+        backendLog(
+          "LuaTools already present for this app (" +
+            have +
+            "/" +
+            need +
+            " manifests); Add button withheld",
+        );
+      })
+      .catch(function () {
+        if (getStoreAppId() !== appid) return;
+        window.__LuaToolsGameAdded = true;
+        backendLog("LuaTools already present for this app; not inserting button");
+      });
   }
 
   function insertAddButton(stackEl) {
@@ -9509,9 +10208,12 @@
                 window.__LuaToolsPresenceCheckInFlight = false;
                 if (getStoreAppId() !== appid) return;
                 if (payload && payload.success && payload.exists === true) {
-                  window.__LuaToolsGameAdded = true;
-                  backendLog(
-                    "LuaTools already present for this app; BPM Add button withheld",
+                  verifyExistingLuaActivation(
+                    appid,
+                    function () {
+                      insertAddButton(findButtonStack());
+                    },
+                    findButtonStack,
                   );
                   return;
                 }
@@ -9973,9 +10675,12 @@
                     const payload =
                       typeof res === "string" ? JSON.parse(res) : res;
                     if (payload && payload.success && payload.exists === true) {
-                      window.__LuaToolsGameAdded = true;
-                      backendLog(
-                        "LuaTools already present for this app; not inserting button",
+                      verifyExistingLuaActivation(
+                        appid,
+                        insertLegacyAddBtn,
+                        function () {
+                          return steamdbContainer;
+                        },
                       );
                       return;
                     }
@@ -10177,32 +10882,64 @@
       // Quick exit if target doesn't have closest method or isn't an element
       if (!evt.target || !evt.target.closest) return;
 
-      const anchor = evt.target.closest(".luatools-button");
+      const anchor = evt.target.closest(
+        ".luatools-button, .luatools-activation-warning",
+      );
       if (anchor) {
         evt.preventDefault();
         evt.stopPropagation(); // Stop propagation to avoid conflicts
         backendLog("LuaTools delegated click");
         try {
-          const appid = getStoreAppId();
+          const parsedAppId = getStoreAppId();
+          const attrAppId = anchor.getAttribute
+            ? parseInt(anchor.getAttribute("data-appid") || "", 10)
+            : NaN;
+          const appid = !isNaN(parsedAppId)
+            ? parsedAppId
+            : !isNaN(attrAppId)
+              ? attrAppId
+              : parseInt(window.__LuaToolsCurrentAppId, 10);
           if (
-            !isNaN(appid) &&
-            typeof Millennium !== "undefined" &&
-            typeof Millennium.callServerMethod === "function"
+            typeof Millennium === "undefined" ||
+            typeof Millennium.callServerMethod !== "function"
           ) {
+            ShowLuaToolsAlert(
+              getDisplayBrand(),
+              lt("LuaTools backend unavailable"),
+            );
+            return;
+          }
+          if (isNaN(appid)) {
+            ShowLuaToolsAlert(
+              getDisplayBrand(),
+              t("menu.error.noAppId", "Could not determine game AppID"),
+            );
+            return;
+          }
+          {
             if (runState.inProgress && runState.appid === appid) {
               backendLog(
                 "LuaTools: operation already in progress for this appid",
               );
+              if (!document.querySelector(".luatools-overlay")) {
+                showTestPopup();
+                startPolling(appid);
+              }
               return;
             }
 
-            const markAddModalTerminal = function (targetOverlay, message) {
+            const markAddModalTerminal = function (
+              targetOverlay,
+              message,
+              options,
+            ) {
               stopAddPolling();
               runState.inProgress = false;
               runState.appid = null;
               if (!targetOverlay || !targetOverlay.isConnected) return;
               const statusEl = targetOverlay.querySelector(".luatools-status");
               if (statusEl && typeof message === "string") {
+                statusEl.style.whiteSpace = "pre-line";
                 statusEl.textContent = message;
               }
               const progressWrap = targetOverlay.querySelector(
@@ -10218,6 +10955,39 @@
               );
               if (cancelBtn) cancelBtn.style.display = "none";
               const hideBtn = targetOverlay.querySelector(".luatools-hide-btn");
+              const showLicenseAction = !!(
+                (options && options.isLicenseError) ||
+                isLicenseErrorPayload(null, message)
+              );
+              if (hideBtn && hideBtn.parentElement) {
+                let settingsBtn = hideBtn.parentElement.querySelector(
+                  ".luatools-open-settings-btn",
+                );
+                if (showLicenseAction) {
+                  if (!settingsBtn) {
+                    settingsBtn = document.createElement("a");
+                    settingsBtn.href = "#";
+                    settingsBtn.className =
+                      "luatools-btn primary luatools-open-settings-btn Focusable";
+                    settingsBtn.tabIndex = 0;
+                    settingsBtn.innerHTML =
+                      "<span>" +
+                      t("Open Settings", "Open Settings") +
+                      "</span>";
+                    settingsBtn.onclick = function (e) {
+                      e.preventDefault();
+                      try {
+                        targetOverlay.remove();
+                      } catch (_) {}
+                      showSettingsManagerPopup(false, null);
+                    };
+                    hideBtn.parentElement.insertBefore(settingsBtn, hideBtn);
+                  }
+                  settingsBtn.style.display = "flex";
+                } else if (settingsBtn) {
+                  settingsBtn.style.display = "none";
+                }
+              }
               if (hideBtn) {
                 hideBtn.style.display = "flex";
                 hideBtn.innerHTML = "<span>" + lt("Close") + "</span>";
@@ -10260,14 +11030,34 @@
                       throw new Error((payload && payload.error) || "Check failed");
                     }
 
-                    const results = payload.results || [];
+                    const results = Array.isArray(payload.results)
+                      ? payload.results
+                      : [];
                     const available = results.filter((r) => r.available);
 
                     if (available.length === 0) {
-                      markAddModalTerminal(
-                        activeOverlay,
-                        lt("Game not found on any available API."),
-                      );
+                      const hasNetworkIssue =
+                        payload.networkBlocked === true ||
+                        results.some(function (r) {
+                          return (
+                            r &&
+                            (r.reason === "network_error" ||
+                              r.reason === "blocked_or_auth" ||
+                              r.reason === "rate_limited")
+                          );
+                        });
+                      const emptyMsg = hasNetworkIssue
+                        ? t(
+                            "network.blocked.title",
+                            "Could not connect to sources (ISP or firewall block)",
+                          ) +
+                          "\n\n" +
+                          t(
+                            "network.blocked.message",
+                            "Your ISP, firewall, or antivirus appears to be blocking GitHub and file sources. Try enabling Cloudflare WARP (1.1.1.1) or disabling filtering temporarily and retry.",
+                          )
+                        : lt("Game not found on any available API.");
+                      markAddModalTerminal(activeOverlay, emptyMsg);
                       return;
                     }
 
@@ -10377,6 +11167,12 @@
                   }
                   const hideBtn = overlay.querySelector(".luatools-hide-btn");
                   if (hideBtn) {
+                    const prevSettingsBtn =
+                      hideBtn.parentElement &&
+                      hideBtn.parentElement.querySelector(
+                        ".luatools-open-settings-btn",
+                      );
+                    if (prevSettingsBtn) prevSettingsBtn.style.display = "none";
                     hideBtn.className =
                       "luatools-btn luatools-hide-btn Focusable";
                     hideBtn.tabIndex = 0;
@@ -10435,8 +11231,11 @@
                           : "";
                       const activeOverlay =
                         document.querySelector(".luatools-overlay");
-                      markAddModalTerminal(activeOverlay, errMsg);
-                      if (!errCode.startsWith("license_")) {
+                      const isLic = isLicenseErrorPayload(payload, errMsg);
+                      markAddModalTerminal(activeOverlay, errMsg, {
+                        isLicenseError: isLic,
+                      });
+                      if (!errCode.startsWith("license_") && !isLic) {
                         onFailedCallback(errMsg);
                       }
                     }
@@ -10703,7 +11502,13 @@
                 });
             }
           }
-        } catch (_) {}
+        } catch (clickErr) {
+          backendLog("LuaTools delegated click error: " + clickErr);
+          ShowLuaToolsAlert(
+            getDisplayBrand(),
+            String((clickErr && clickErr.message) || clickErr || lt("Unknown error")),
+          );
+        }
       }
     },
     false,
@@ -11121,11 +11926,15 @@
                 runState.inProgress = false;
                 runState.appid = null;
                 window.__LuaToolsGameAdded = true;
-                // Remove button since game is added
-                const btnEl = document.querySelector(".luatools-button");
-                if (btnEl && btnEl.parentElement) {
-                  btnEl.parentElement.removeChild(btnEl);
-                }
+                window.__LuaToolsActivationWarning = null;
+                // Remove add/warning buttons since game is added
+                document
+                  .querySelectorAll(".luatools-button, .luatools-activation-warning")
+                  .forEach(function (btnEl) {
+                    if (btnEl && btnEl.parentElement) {
+                      btnEl.parentElement.removeChild(btnEl);
+                    }
+                  });
                 // Steam may take a moment to notice the new stplug-in entry. The
                 // SharedJS bridge waits for the app to appear, opens its Library
                 // page, then invokes Steam's native install-location wizard.
@@ -11172,15 +11981,41 @@
                 }
 
                 // show error in the popup if visible
-                if (status)
+                if (status) {
+                  status.style.whiteSpace = "pre-line";
                   status.textContent = lt("Failed: {error}").replace(
                     "{error}",
                     st.error || lt("Unknown error"),
                   );
+                }
                 // Hide Cancel button and update Hide to Close
                 const cancelBtn = overlay.querySelector(".luatools-cancel-btn");
                 if (cancelBtn) cancelBtn.style.display = "none";
                 const hideBtn = overlay.querySelector(".luatools-hide-btn");
+                if (
+                  hideBtn &&
+                  hideBtn.parentElement &&
+                  isLicenseErrorPayload(st, st.error) &&
+                  !hideBtn.parentElement.querySelector(
+                    ".luatools-open-settings-btn",
+                  )
+                ) {
+                  const settingsBtn = document.createElement("a");
+                  settingsBtn.href = "#";
+                  settingsBtn.className =
+                    "luatools-btn primary luatools-open-settings-btn Focusable";
+                  settingsBtn.tabIndex = 0;
+                  settingsBtn.innerHTML =
+                    "<span>" + t("Open Settings", "Open Settings") + "</span>";
+                  settingsBtn.onclick = function (e) {
+                    e.preventDefault();
+                    try {
+                      overlay.remove();
+                    } catch (_) {}
+                    showSettingsManagerPopup(false, null);
+                  };
+                  hideBtn.parentElement.insertBefore(settingsBtn, hideBtn);
+                }
                 if (hideBtn) {
                   hideBtn.style.display = "flex";
                   hideBtn.className =
@@ -11260,6 +12095,8 @@
       window.__LuaToolsRestartInserted = false;
       window.__LuaToolsIconInserted = false;
       window.__LuaToolsHeaderInserted = false;
+      window.__LuaToolsActivationWarning = null;
+      lastPostAddInstallAppId = "";
 
       window.__LuaToolsPresenceCheckInFlight = false;
       window.__LuaToolsPresenceCheckAppId = undefined;

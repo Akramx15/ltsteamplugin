@@ -77,7 +77,7 @@ local function _available_theme_files()
     
     local themes_json_path = fs.join(paths.get_plugin_dir(), "public", "themes", "themes.json")
     if fs.exists(themes_json_path) then
-        local themes_text = utils.read_text(themes_json_path)
+        local themes_text = utils.strip_bom(utils.read_text(themes_json_path))
         if utils.looks_like_json(themes_text) then
             local success, data = pcall(cjson.decode, themes_text)
             if success and type(data) == "table" then

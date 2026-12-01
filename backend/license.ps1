@@ -11,7 +11,6 @@ param(
 $ErrorActionPreference = "Stop"
 # secret is XOR-obfuscated (b64) so it is not a plain grep target in the public repo
 $SecretB64 = "GxEIbhcJdwlpGQhpDncRaQN3aGpobHcMYw=="
-$Secret  = [Text.Encoding]::UTF8.GetString([byte[]]([Convert]::FromBase64String($SecretB64) | ForEach-Object { $_ -bxor 0x5A }))
 $Crockf  = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 # 64-bit registry view explicitly: a 32-bit PowerShell (Millennium's Lua host can be one) would
@@ -26,6 +25,41 @@ function Get-MachineGuid64 {
         $base.Close()
         if ($v) { return [string]$v }
     } catch { }
+    try {
+        $regExe = Join-Path $env:SystemRoot "System32\reg.exe"
+        $regOut = & $regExe query "HKLM\SOFTWARE\Microsoft\Cryptography" /v MachineGuid /reg:64 2>$null
+        foreach ($line in $regOut) {
+            if ($line -match 'MachineGuid\s+REG_SZ\s+(\S+)') {
+                return [string]$Matches[1]
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Get-DriveSerial {
+    $drives = @('C:')
+    if ($env:SystemDrive -and $env:SystemDrive -match '^[A-Za-z]:$' -and $env:SystemDrive.ToUpper() -ne 'C:') {
+        $drives += $env:SystemDrive.ToUpper()
+    }
+    foreach ($d in $drives) {
+        try {
+            $serial = [string](Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$d'" -ErrorAction Stop).VolumeSerialNumber
+            if ($serial) { return $serial }
+        } catch { }
+        try {
+            $serial = [string](Get-WmiObject -Class Win32_LogicalDisk -Filter "DeviceID='$d'" -ErrorAction Stop).VolumeSerialNumber
+            if ($serial) { return $serial }
+        } catch { }
+        try {
+            $volOut = & "$env:SystemRoot\System32\cmd.exe" /c "vol $d" 2>$null
+            foreach ($line in $volOut) {
+                if ($line -match '([0-9A-Fa-f]{4})-([0-9A-Fa-f]{4})') {
+                    return ($Matches[1] + $Matches[2]).ToUpper()
+                }
+            }
+        } catch { }
+    }
     return $null
 }
 
@@ -46,13 +80,7 @@ function Get-RawHwid {
     }
     if (-not $uuid) { $missing += "BIOS-UUID" }
 
-    $drive = $null
-    try {
-        $drive = [string](Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop).VolumeSerialNumber
-    } catch { }
-    if (-not $drive) {
-        try { $drive = [string](Get-WmiObject -Class Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop).VolumeSerialNumber } catch { }
-    }
+    $drive = Get-DriveSerial
     if (-not $drive) { $missing += "VolumeSerial" }
 
     # Fail closed: substituting UNKNOWN_* would give two broken machines the same identity.
@@ -70,10 +98,11 @@ function Format-Display([string]$raw) {
 }
 
 function Get-KeyFor([string]$displayHwid) {
+    $sec = [Text.Encoding]::UTF8.GetString([byte[]]([Convert]::FromBase64String($SecretB64) | ForEach-Object { $_ -bxor 0x5A }))
     $msg = ($displayHwid -replace '-', '').ToLower()
     if ($msg.Length -gt 16) { $msg = $msg.Substring(0, 16) }
     $hmac = New-Object System.Security.Cryptography.HMACSHA256
-    $hmac.Key = [System.Text.Encoding]::UTF8.GetBytes($Secret)
+    $hmac.Key = [System.Text.Encoding]::UTF8.GetBytes($sec)
     $mac = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($msg))
     [byte[]]$ten = $mac[0..9]
 
@@ -85,16 +114,46 @@ function Get-KeyFor([string]$displayHwid) {
 }
 
 if ($PrintHwid -or $Key -ne "") {
-    try { $hwid = Format-Display (Get-RawHwid) } catch { $hwid = $null }
+    $errTag = ""
+    try {
+        if ("$($ExecutionContext.SessionState.LanguageMode)" -eq "ConstrainedLanguage") {
+            throw "CONSTRAINED_LANGUAGE"
+        }
+        $hwid = Format-Display (Get-RawHwid)
+    } catch {
+        $hwid = $null
+        $fq = "$($_.FullyQualifiedErrorId)"
+        $msg = "$($_.Exception.Message)"
+        if ($fq -match "Constrained_?Language" -or $msg -match "Constrained_?Language") {
+            $errTag = "CONSTRAINED_LANGUAGE"
+        } elseif ($msg -match "HWID-COMPONENT-MISSING:\s*([^\s]+)") {
+            $parts = $Matches[1]
+            if ($parts -match "BIOS-UUID" -and $parts -match "VolumeSerial") { $errTag = "WMI_AND_DRIVE" }
+            elseif ($parts -match "BIOS-UUID") { $errTag = "WMI_BIOS_UUID" }
+            elseif ($parts -match "VolumeSerial") { $errTag = "DRIVE_VOLUME_SERIAL" }
+            elseif ($parts -match "MachineGuid") { $errTag = "REGISTRY_MACHINE_GUID" }
+            else { $errTag = "MISSING_COMPONENT" }
+        } else {
+            $errTag = "PS_RUNTIME"
+        }
+    }
     if (-not $hwid) {
+        if ($errTag) { Write-Output "ERR=$errTag" }
         Write-Output "RESULT=ERROR"
         if ($PrintHwid) { Write-Output "HWID=UNKNOWN" }
     } else {
         if ($PrintHwid) { Write-Output "HWID=$hwid" }
         if ($Key -ne "") {
-            $norm = ($Key -replace '-', '').Trim().ToUpper()
-            $expected = (Get-KeyFor $hwid) -replace '-', ''
-            if ($norm -eq $expected) { Write-Output "RESULT=OK" } else { Write-Output "RESULT=BAD" }
+            try {
+                $norm = ($Key -replace '-', '').Trim().ToUpper()
+                $expected = (Get-KeyFor $hwid) -replace '-', ''
+                if ($norm -eq $expected) { Write-Output "RESULT=OK" } else { Write-Output "RESULT=BAD" }
+            } catch {
+                $fq2 = "$($_.FullyQualifiedErrorId)"
+                if ($fq2 -match "ConstrainedLanguage") { Write-Output "ERR=CONSTRAINED_LANGUAGE" }
+                else { Write-Output "ERR=HMAC_RUNTIME" }
+                Write-Output "RESULT=ERROR"
+            }
         }
     }
 }
