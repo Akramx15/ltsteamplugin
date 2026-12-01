@@ -7,7 +7,7 @@
   "use strict";
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.5";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.6";
   }
 
   // Inject gamepad navigation CSS
@@ -674,14 +674,14 @@
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
     window.__LUATOOLS_LOADED__ = true;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.5";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.6";
   }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
-  const FALLBACK_PLUGIN_VERSION = "9.1.5";
+  const FALLBACK_PLUGIN_VERSION = "9.1.6";
 
   function getPluginVersionText() {
     try {
@@ -4448,6 +4448,40 @@
           }
         }
         badgesRow.appendChild(makeBadge(bstText, bstTone));
+
+        if (d.vcRedist && d.vcRedist.healthy === false) {
+          const missingArch = [
+            !d.vcRedist.x64 ? "x64" : "",
+            !d.vcRedist.x86 ? "x86" : "",
+          ]
+            .filter(Boolean)
+            .join(", ");
+          badgesRow.appendChild(
+            makeBadge(
+              t("diagnostics.vcredist.missing", "VC++ runtime missing") +
+                (missingArch ? " (" + missingArch + ")" : ""),
+              "warn",
+            ),
+          );
+        }
+
+        if (
+          Array.isArray(d.conflictingPlugins) &&
+          d.conflictingPlugins.length > 0
+        ) {
+          badgesRow.appendChild(
+            makeBadge(
+              t(
+                "diagnostics.plugins.conflict",
+                "Conflicting plugin detected",
+              ) +
+                " [" +
+                d.conflictingPlugins.join(", ") +
+                "]",
+              "warn",
+            ),
+          );
+        }
 
         if (Number(d.tempDlStaleCount) > 0) {
           badgesRow.appendChild(

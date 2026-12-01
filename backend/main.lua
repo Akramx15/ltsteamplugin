@@ -795,7 +795,7 @@ local function _detect_bst_diagnostics(steam_dir)
                 table.insert(loaders, name)
             end
         end
-        for _, name in ipairs({ "winmm.dll", "hid.dll" }) do
+        for _, name in ipairs({ "winmm.dll", "winmm_real.dll", "hid.dll" }) do
             if fs.exists(fs.join(steam_dir, name)) then
                 table.insert(legacy_dlls, name)
             end
@@ -832,6 +832,85 @@ local function _detect_bst_diagnostics(steam_dir)
         tomlStatus = toml_status,
         healthy = healthy,
     }, loaders, legacy_dlls
+end
+
+local function _detect_conflicting_plugins(steam_dir)
+    local conflicts = {}
+    if type(steam_dir) ~= "string" or steam_dir == "" then return conflicts end
+    local plugins_dir = fs.join(steam_dir, "millennium", "plugins")
+    if not fs.exists(plugins_dir) then return conflicts end
+    local ok_list, entries = pcall(fs.list, plugins_dir)
+    if not ok_list or type(entries) ~= "table" then return conflicts end
+    for _, entry in ipairs(entries) do
+        local name = type(entry) == "table" and tostring(entry.name or "") or ""
+        if name ~= "" then
+            local entry_path = entry.path or fs.join(plugins_dir, name)
+            local is_dir = entry.is_directory
+            if is_dir == nil and type(fs.is_directory) == "function" then
+                local ok_d, d = pcall(fs.is_directory, entry_path)
+                is_dir = ok_d and d == true
+            end
+            if is_dir ~= false then
+                local lname = name:lower()
+                if lname ~= "luatools" then
+                    local matched = lname:find("ltsteamplugin", 1, true) ~= nil
+                        or lname:find("luatools", 1, true) ~= nil
+                    if not matched then
+                        local pj_path = fs.join(plugins_dir, name, "plugin.json")
+                        if fs.exists(pj_path) then
+                            local ok_j, pj = pcall(utils.read_json, pj_path)
+                            if ok_j and type(pj) == "table" then
+                                local pn = tostring(pj.name or ""):lower()
+                                local cn = tostring(pj.common_name or ""):lower()
+                                if pn == "luatools"
+                                    or cn:find("luatools", 1, true)
+                                    or cn:find("akram", 1, true) then
+                                    matched = true
+                                end
+                            end
+                        end
+                    end
+                    if matched then
+                        table.insert(conflicts, name)
+                    end
+                end
+            end
+        end
+    end
+    table.sort(conflicts)
+    return conflicts
+end
+
+local function _has_vcredist_dlls(dir)
+    if type(dir) ~= "string" or dir == "" then return false end
+    return fs.exists(fs.join(dir, "vcruntime140.dll"))
+        and fs.exists(fs.join(dir, "msvcp140.dll"))
+end
+
+local function _detect_vcredist()
+    local x64_ok, x86_ok = true, true
+    if m_utils.getenv("OS") == "Windows_NT" then
+        local sys_root = m_utils.getenv("SystemRoot") or m_utils.getenv("windir") or "C:\\Windows"
+        local is_64 = ((m_utils.getenv("PROCESSOR_ARCHITEW6432") or "") ~= "")
+            or fs.exists(fs.join(sys_root, "SysWOW64"))
+            or fs.exists(fs.join(sys_root, "Sysnative", "kernel32.dll"))
+        if is_64 then
+            local sys64 = fs.exists(fs.join(sys_root, "Sysnative", "kernel32.dll"))
+                and fs.join(sys_root, "Sysnative")
+                or fs.join(sys_root, "System32")
+            local sys32 = fs.join(sys_root, "SysWOW64")
+            x64_ok = _has_vcredist_dlls(sys64)
+            x86_ok = _has_vcredist_dlls(sys32)
+        else
+            x64_ok = true
+            x86_ok = _has_vcredist_dlls(fs.join(sys_root, "System32"))
+        end
+    end
+    return {
+        x64 = x64_ok,
+        x86 = x86_ok,
+        healthy = (x64_ok and x86_ok),
+    }
 end
 
 local function _count_stale_temp_dl()
@@ -875,6 +954,8 @@ function GetDiagnosticsSummary()
         local lic_err = license.last_error()
 
         local bst, loaders, legacy_dlls = _detect_bst_diagnostics(steam_dir)
+        local conflicts = _detect_conflicting_plugins(steam_dir)
+        local vc = _detect_vcredist()
         local stale_count = _count_stale_temp_dl()
 
         local summary_lines = {
@@ -888,6 +969,8 @@ function GetDiagnosticsSummary()
                 tostring(bst.dllExists), bst.dllSize,
                 table.concat(loaders, ","), table.concat(legacy_dlls, ","),
                 bst.tomlStatus, tostring(bst.healthy)),
+            string.format("Env: vcredist(x64=%s,x86=%s) conflicts=[%s]",
+                tostring(vc.x64), tostring(vc.x86), table.concat(conflicts, ",")),
             string.format("TempDL stale artifacts: %d", stale_count),
         }
         local summary_text = _scrub_secrets(table.concat(summary_lines, "\n"))
@@ -904,6 +987,8 @@ function GetDiagnosticsSummary()
                 hwidHint = hwid_hint,
             },
             betterSteamTools = bst,
+            vcRedist = vc,
+            conflictingPlugins = (#conflicts > 0) and conflicts or "__EMPTY_ARRAY__",
             tempDlStaleCount = stale_count,
             summaryText = summary_text,
         }
