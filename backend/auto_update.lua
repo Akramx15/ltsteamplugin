@@ -220,24 +220,47 @@ function auto_update.check_for_updates_now()
     local is_windows = m_utils.getenv("OS") == "Windows_NT"
     local auth = ""
     if token ~= "" then auth = '-H "Authorization: Bearer ' .. token .. '" ' end
-    local cmd
     if is_windows then
-        cmd = string.format(
-            '%%SystemRoot%%\\System32\\curl.exe -fsSL --connect-timeout 15 --max-time 180 %s-A "discord(dot)gg/luatools" "%s" -o "%s" && %%SystemRoot%%\\System32\\tar.exe -xf "%s" -C "%s"',
-            auth, zip_url, pending_zip, pending_zip, staging
+        local dl_cmd = string.format(
+            '%%SystemRoot%%\\System32\\curl.exe -fsSL --connect-timeout 15 --max-time 180 %s-A "discord(dot)gg/luatools" "%s" -o "%s"',
+            auth, zip_url, pending_zip
         )
+        local dl_out, dl_status = m_utils.exec(dl_cmd)
+        if dl_out == nil or (dl_status ~= nil and tonumber(dl_status) ~= 0) then
+            local mirror_url = utils.get_github_mirror_url(zip_url)
+            if mirror_url and not mirror_url:find('["\r\n]') then
+                logger.warn("AutoUpdate direct curl failed (" .. tostring(dl_status) .. "), retrying via mirror")
+                pcall(fs.remove, pending_zip)
+                local mirror_cmd = string.format(
+                    '%%SystemRoot%%\\System32\\curl.exe -fsSL --connect-timeout 15 --max-time 180 -A "discord(dot)gg/luatools" "%s" -o "%s"',
+                    mirror_url, pending_zip
+                )
+                dl_out, dl_status = m_utils.exec(mirror_cmd)
+            end
+            if dl_out == nil or (dl_status ~= nil and tonumber(dl_status) ~= 0) then
+                logger.warn("AutoUpdate download failed status=" .. tostring(dl_status) .. " out=" .. tostring(dl_out or ""))
+                cleanup_update_artifacts(staging, pending_zip)
+                return { success = false, error = "Update download failed (" .. tostring(dl_status) .. ")" }
+            end
+        end
+        local ext_cmd = string.format('%%SystemRoot%%\\System32\\tar.exe -xf "%s" -C "%s"', pending_zip, staging)
+        local ext_out, ext_status = m_utils.exec(ext_cmd)
+        if ext_out == nil or (ext_status ~= nil and tonumber(ext_status) ~= 0) then
+            logger.warn("AutoUpdate extract failed status=" .. tostring(ext_status) .. " out=" .. tostring(ext_out or ""))
+            cleanup_update_artifacts(staging, pending_zip)
+            return { success = false, error = "Update extract failed (" .. tostring(ext_status) .. ")" }
+        end
     else
-        cmd = string.format(
+        local cmd = string.format(
             'curl -fsSL --connect-timeout 15 --max-time 180 %s-o "%s" "%s" && unzip -o -q "%s" -d "%s"',
             auth, pending_zip, zip_url, pending_zip, staging
         )
-    end
-
-    local out, status = m_utils.exec(cmd)
-    if out == nil or (status ~= nil and tonumber(status) ~= 0) then
-        logger.warn("AutoUpdate download/extract failed status=" .. tostring(status) .. " out=" .. tostring(out or ""))
-        cleanup_update_artifacts(staging, pending_zip)
-        return { success = false, error = "Update download/extract failed (" .. tostring(status) .. ")" }
+        local out, status = m_utils.exec(cmd)
+        if out == nil or (status ~= nil and tonumber(status) ~= 0) then
+            logger.warn("AutoUpdate download/extract failed status=" .. tostring(status) .. " out=" .. tostring(out or ""))
+            cleanup_update_artifacts(staging, pending_zip)
+            return { success = false, error = "Update download/extract failed (" .. tostring(status) .. ")" }
+        end
     end
 
     local applied, apply_err = apply_staged_tree(staging, latest_version)

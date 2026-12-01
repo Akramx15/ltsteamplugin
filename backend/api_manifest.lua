@@ -1,3 +1,4 @@
+local m_utils = require("utils")
 local fs = require("fs")
 local config = require("config")
 local http_client = require("http_client")
@@ -9,6 +10,105 @@ local api_manifest = {}
 
 local _APIS_INIT_DONE = false
 local _INIT_APIS_LAST_MESSAGE = ""
+local API_SYNC_STAMP_FILE = "api_sync_last_check.txt"
+
+local function clone_api_entry(src)
+    local item = {
+        name = tostring(src.name or "Unknown"),
+        url = tostring(src.url or ""),
+        success_code = tonumber(src.success_code) or 200,
+        unavailable_code = tonumber(src.unavailable_code) or 404,
+        enabled = src.enabled ~= false,
+    }
+    if src.api_key ~= nil then
+        item.api_key = tostring(src.api_key)
+    end
+    return item
+end
+
+function api_manifest.fetch_remote_manifest()
+    local urls = {
+        config.API_MANIFEST_URL,
+        config.API_MANIFEST_PROXY_URL,
+        config.API_MANIFEST_MIRROR_URL,
+    }
+    for _, url in ipairs(urls) do
+        if type(url) == "string" and url ~= "" then
+            local ok_req, resp = pcall(http_client.get, url, { timeout = 6 })
+            if ok_req and resp and tonumber(resp.status) == 200 and type(resp.body) == "string" and resp.body ~= "" then
+                local normalized = utils.normalize_manifest_text(resp.body)
+                local clean = utils.strip_bom(normalized ~= "" and normalized or resp.body)
+                if utils.looks_like_json(clean) then
+                    local data = utils.decode_json(clean)
+                    if type(data) == "table" and type(data.api_list) == "table" and #data.api_list > 0 then
+                        logger.log("ApiManifest: Fetched remote api.json (" .. tostring(#data.api_list) .. " entries) from " .. url)
+                        return data, clean
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function api_manifest.merge_remote_apis(local_data, remote_data)
+    local out = { api_list = {} }
+    local changed = false
+    local local_list = (type(local_data) == "table" and type(local_data.api_list) == "table") and local_data.api_list or {}
+    local remote_list = (type(remote_data) == "table" and type(remote_data.api_list) == "table") and remote_data.api_list or {}
+
+    local remote_by_key = {}
+    for _, r in ipairs(remote_list) do
+        if type(r) == "table" and type(r.name) == "string" and r.name ~= "" then
+            remote_by_key[r.name:lower()] = r
+        end
+    end
+
+    local seen = {}
+    for _, item in ipairs(local_list) do
+        if type(item) == "table" and type(item.name) == "string" and item.name ~= "" then
+            local key = item.name:lower()
+            seen[key] = true
+            local merged_item = clone_api_entry(item)
+            local remote_match = remote_by_key[key]
+            if remote_match then
+                local r_url = tostring(remote_match.url or "")
+                if r_url ~= "" and merged_item.url ~= r_url then
+                    merged_item.url = r_url
+                    changed = true
+                end
+                local r_ok = tonumber(remote_match.success_code)
+                if r_ok and merged_item.success_code ~= r_ok then
+                    merged_item.success_code = r_ok
+                    changed = true
+                end
+                local r_unavail = tonumber(remote_match.unavailable_code)
+                if r_unavail and merged_item.unavailable_code ~= r_unavail then
+                    merged_item.unavailable_code = r_unavail
+                    changed = true
+                end
+                if remote_match.api_key ~= nil and merged_item.api_key == nil then
+                    merged_item.api_key = tostring(remote_match.api_key)
+                    changed = true
+                end
+            end
+            table.insert(out.api_list, merged_item)
+        end
+    end
+
+    for _, r in ipairs(remote_list) do
+        if type(r) == "table" and type(r.name) == "string" and r.name ~= "" then
+            local key = r.name:lower()
+            if not seen[key] then
+                seen[key] = true
+                table.insert(out.api_list, clone_api_entry(r))
+                changed = true
+            end
+        end
+    end
+
+    return out, changed
+end
 
 function api_manifest.init_apis()
     logger.log("InitApis: invoked")
@@ -18,40 +118,38 @@ function api_manifest.init_apis()
     end
 
     local api_json_path = paths.backend_path(config.API_JSON_FILE)
+    local sync_stamp_path = paths.backend_path(API_SYNC_STAMP_FILE)
     local message = ""
 
     if fs.exists(api_json_path) then
-        logger.log("InitApis: Local file exists -> " .. api_json_path .. "; skipping remote fetch")
-    else
-        logger.log("InitApis: Local file not found -> " .. api_json_path)
-        local manifest_text = ""
-        
-        logger.log("InitApis: Fetching manifest from " .. config.API_MANIFEST_URL)
-        local resp = http_client.get(config.API_MANIFEST_URL, { timeout = 15 })
-        if resp and resp.status == 200 and resp.body then
-            manifest_text = resp.body
-            logger.log("InitApis: Fetched manifest, length=" .. tostring(#manifest_text))
-        else
-            logger.warn("InitApis: Primary URL failed, trying proxy...")
-            resp = http_client.get(config.API_MANIFEST_PROXY_URL, { timeout = config.HTTP_PROXY_TIMEOUT_SECONDS })
-            if resp and resp.status == 200 and resp.body then
-                manifest_text = resp.body
-                logger.log("InitApis: Fetched manifest from proxy, length=" .. tostring(#manifest_text))
+        logger.log("InitApis: Local file exists -> " .. api_json_path)
+        local last_sync = tonumber(m_utils.read_file(sync_stamp_path) or "") or 0
+        local interval = tonumber(config.API_SYNC_INTERVAL_SECONDS) or (6 * 60 * 60)
+        if os.time() - last_sync >= interval then
+            local remote_data = api_manifest.fetch_remote_manifest()
+            if remote_data then
+                local local_data = utils.read_json(api_json_path)
+                local merged, changed = api_manifest.merge_remote_apis(local_data, remote_data)
+                if changed and type(merged.api_list) == "table" and #merged.api_list > 0 then
+                    local formatted = utils.normalize_manifest_text(utils.encode_json(merged))
+                    utils.write_text(api_json_path, formatted)
+                    logger.log("InitApis: Merged remote api.json (" .. tostring(#merged.api_list) .. " entries)")
+                end
+                pcall(m_utils.write_file, sync_stamp_path, tostring(os.time()))
             else
-                logger.warn("InitApis: Proxy also failed")
+                logger.warn("InitApis: Remote api.json sync failed (fail-open, keeping local api.json)")
             end
         end
-
-        local normalized = ""
-        if manifest_text ~= "" then
-            normalized = utils.normalize_manifest_text(manifest_text)
-        end
-
-        if normalized ~= "" then
-            utils.write_text(api_json_path, normalized)
-            local count = utils.count_apis(normalized)
+    else
+        logger.log("InitApis: Local file not found -> " .. api_json_path)
+        local remote_data, raw_normalized = api_manifest.fetch_remote_manifest()
+        if remote_data and raw_normalized then
+            local formatted = utils.normalize_manifest_text(utils.encode_json(remote_data))
+            utils.write_text(api_json_path, formatted)
+            local count = #remote_data.api_list
             message = "No API's Configured, Loaded " .. tostring(count) .. " Free Ones :D"
             logger.log("InitApis: Wrote new api.json with " .. tostring(count) .. " entries")
+            pcall(m_utils.write_file, sync_stamp_path, tostring(os.time()))
         else
             message = "No API's Configured and failed to load free ones"
             logger.warn("InitApis: Manifest empty, nothing written")
@@ -80,37 +178,20 @@ end
 
 function api_manifest.fetch_free_apis_now()
     logger.log("LuaTools: FetchFreeApisNow invoked")
-    local manifest_text = ""
-
-    logger.log("LuaTools: Fetching manifest from " .. config.API_MANIFEST_URL)
-    local resp = http_client.get(config.API_MANIFEST_URL, { timeout = 15 })
-    if resp and resp.status == 200 and resp.body then
-        manifest_text = resp.body
-        logger.log("LuaTools: Fetched manifest from primary URL")
-    else
-        logger.warn("LuaTools: Primary manifest URL failed, trying proxy...")
-        resp = http_client.get(config.API_MANIFEST_PROXY_URL, { timeout = config.HTTP_PROXY_TIMEOUT_SECONDS })
-        if resp and resp.status == 200 and resp.body then
-            manifest_text = resp.body
-            logger.log("LuaTools: Fetched manifest from proxy URL")
-        else
-            logger.warn("LuaTools: Proxy manifest URL also failed")
-            return { success = false, error = "Both URLs failed" }
-        end
+    local remote_data = api_manifest.fetch_remote_manifest()
+    if not remote_data or type(remote_data.api_list) ~= "table" or #remote_data.api_list == 0 then
+        logger.warn("LuaTools: All remote api.json URLs failed")
+        return { success = false, error = "All manifest URLs failed" }
     end
 
-    local normalized = ""
-    if manifest_text ~= "" then
-        normalized = utils.normalize_manifest_text(manifest_text)
-    end
+    local api_json_path = paths.backend_path(config.API_JSON_FILE)
+    local local_data = fs.exists(api_json_path) and utils.read_json(api_json_path) or { api_list = {} }
+    local merged = api_manifest.merge_remote_apis(local_data, remote_data)
+    local formatted = utils.normalize_manifest_text(utils.encode_json(merged))
+    utils.write_text(api_json_path, formatted)
+    pcall(m_utils.write_file, paths.backend_path(API_SYNC_STAMP_FILE), tostring(os.time()))
 
-    if normalized == "" then
-        return { success = false, error = "Empty manifest" }
-    end
-
-    utils.write_text(paths.backend_path(config.API_JSON_FILE), normalized)
-    local count = utils.count_apis(normalized)
-    return { success = true, count = count }
+    return { success = true, count = #merged.api_list }
 end
 
 function api_manifest.load_api_manifest()

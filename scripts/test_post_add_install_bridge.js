@@ -40,6 +40,28 @@ assert.ok(
     pollingSource.indexOf('if (st.status === "done")'),
   "install wizard must only be requested from the completed state",
 );
+const doneStart = pollingSource.indexOf('if (st.status === "done")');
+const failedStart = pollingSource.indexOf(
+  'if (st.status === "failed")',
+  doneStart,
+);
+assert.ok(doneStart >= 0 && failedStart > doneStart, "done state block missing");
+const doneSource = pollingSource.slice(doneStart, failedStart);
+assert.match(
+  doneSource,
+  /\.luatools-go-game-btn[\s\S]*goGameBtn\.onclick\s*=[\s\S]*openSteamInstallDialog\(appid\);/,
+  "install wizard must be triggered by .luatools-go-game-btn onclick",
+);
+assert.doesNotMatch(
+  doneSource,
+  /setTimeout\([\s\S]*overlay\.remove\(/,
+  "done state must not auto-dismiss completion modal with setTimeout",
+);
+assert.doesNotMatch(
+  doneSource,
+  /setTimeout\s*\(/,
+  "done state must not schedule any auto-dismiss timer",
+);
 
 function createHarness({ overviewAfter = 1, withWizard = true } = {}) {
   let now = 1000;

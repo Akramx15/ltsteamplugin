@@ -372,6 +372,7 @@
     "Open Fixes Page": "فتح صفحة الإصلاحات",
     "Open Settings": "فتح الإعدادات",
     "activation.partialWarning": "ملفات التفعيل غير مكتملة ({have}/{need}). اضغط لإعادة التنزيل والإصلاح.",
+    "add.goToGame": "الانتقال إلى اللعبة للتحميل",
     "diagnostics.bst.healthy": "BetterSteamTools جاهز",
     "diagnostics.bst.legacyConflict": "تعارض ملف تحميل قديم (winmm.dll / winmm_real.dll / hid.dll)",
     "diagnostics.bst.missing": "BetterSteamTools غير مثبت أو غير مكتمل",

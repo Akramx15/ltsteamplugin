@@ -10,7 +10,7 @@
   "use strict";
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.6";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.7";
   }
 
   // Inject gamepad navigation CSS
@@ -677,14 +677,14 @@
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
     window.__LUATOOLS_LOADED__ = true;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.6";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.7";
   }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
-  const FALLBACK_PLUGIN_VERSION = "9.1.6";
+  const FALLBACK_PLUGIN_VERSION = "9.1.7";
 
   function getPluginVersionText() {
     try {
@@ -1622,6 +1622,7 @@
         html.luatools-fa-failed i.fa-spinner::before { content: "⟳"; }
         html.luatools-fa-failed i.fa-magnifying-glass::before { content: "🔍"; }
         html.luatools-fa-failed i.fa-shield-halved::before { content: "🛡"; }
+        html.luatools-fa-failed i.fa-download::before { content: "⬇"; }
       `;
 
     try {
@@ -10996,6 +10997,9 @@
                 (options && options.isLicenseError) ||
                 isLicenseErrorPayload(null, message)
               );
+              clearAddModalExtraButtons(targetOverlay, {
+                keepSettings: showLicenseAction,
+              });
               if (hideBtn && hideBtn.parentElement) {
                 let settingsBtn = hideBtn.parentElement.querySelector(
                   ".luatools-open-settings-btn",
@@ -11021,8 +11025,6 @@
                     hideBtn.parentElement.insertBefore(settingsBtn, hideBtn);
                   }
                   settingsBtn.style.display = "flex";
-                } else if (settingsBtn) {
-                  settingsBtn.style.display = "none";
                 }
               }
               if (hideBtn) {
@@ -11202,14 +11204,9 @@
                     cancelBtn.style.display = "flex";
                     cancelBtn.innerHTML = `<span>${lt("Cancel")}</span>`;
                   }
+                  clearAddModalExtraButtons(overlay);
                   const hideBtn = overlay.querySelector(".luatools-hide-btn");
                   if (hideBtn) {
-                    const prevSettingsBtn =
-                      hideBtn.parentElement &&
-                      hideBtn.parentElement.querySelector(
-                        ".luatools-open-settings-btn",
-                      );
-                    if (prevSettingsBtn) prevSettingsBtn.style.display = "none";
                     hideBtn.className =
                       "luatools-btn luatools-hide-btn Focusable";
                     hideBtn.tabIndex = 0;
@@ -11469,6 +11466,7 @@
               }
 
               // Update Cancel button: show it, hide the Hide/Close button, and make it close the modal
+              clearAddModalExtraButtons(overlay);
               const cancelBtn = overlay.querySelector(".luatools-cancel-btn");
               const hideBtn = overlay.querySelector(".luatools-hide-btn");
 
@@ -11550,6 +11548,20 @@
     },
     false,
   ); // Changed from true to false (bubble phase instead of capture phase)
+
+  function clearAddModalExtraButtons(targetOverlay, options) {
+    if (!targetOverlay) return;
+    const keepSettings = !!(options && options.keepSettings);
+    const hideBtn = targetOverlay.querySelector(".luatools-hide-btn");
+    const row = hideBtn && hideBtn.parentElement;
+    if (!row) return;
+    const selector = keepSettings
+      ? ".luatools-go-game-btn"
+      : ".luatools-open-settings-btn, .luatools-go-game-btn";
+    row.querySelectorAll(selector).forEach(function (el) {
+      el.remove();
+    });
+  }
 
   // Poll backend for progress and update progress bar and text
   function startPolling(appid, onFailedCallback) {
@@ -11942,17 +11954,52 @@
                   }
                 }
 
-                // Update Hide button to styled Close
+                // Keep completion modal open with side-by-side Go to Game & Install + Close buttons
                 const hideBtn = overlay.querySelector(".luatools-hide-btn");
                 if (hideBtn) {
+                  const btnRow = hideBtn.parentElement;
+                  if (btnRow) {
+                    btnRow.style.display = "flex";
+                    btnRow.style.gap = "10px";
+                    btnRow.style.justifyContent = "center";
+                    btnRow.style.flexWrap = "wrap";
+                    btnRow
+                      .querySelectorAll(".luatools-open-settings-btn")
+                      .forEach(function (el) {
+                        el.remove();
+                      });
+                    let goGameBtn = btnRow.querySelector(
+                      ".luatools-go-game-btn",
+                    );
+                    if (!goGameBtn) {
+                      goGameBtn = document.createElement("a");
+                      goGameBtn.href = "#";
+                      btnRow.insertBefore(goGameBtn, hideBtn);
+                    }
+                    goGameBtn.className =
+                      "luatools-btn primary luatools-go-game-btn Focusable";
+                    goGameBtn.tabIndex = 0;
+                    goGameBtn.style.cssText =
+                      "min-width:170px;display:flex;align-items:center;justify-content:center;text-align:center;";
+                    goGameBtn.innerHTML =
+                      '<i class="fa-solid fa-download" style="margin-inline-end:6px;"></i><span>' +
+                      t("add.goToGame", "Go to Game & Install") +
+                      "</span>";
+                    goGameBtn.onclick = function (e) {
+                      e.preventDefault();
+                      if (overlay && overlay.parentElement) overlay.remove();
+                      lastPostAddInstallAppId = "";
+                      openSteamInstallDialog(appid);
+                    };
+                  }
                   hideBtn.className =
-                    "luatools-btn primary luatools-hide-btn Focusable";
+                    "luatools-btn luatools-hide-btn Focusable";
                   hideBtn.tabIndex = 0;
                   hideBtn.setAttribute("data-lt-close", "1");
                   hideBtn.style.cssText =
-                    "min-width:140px;display:flex;align-items:center;justify-content:center;text-align:center;";
+                    "min-width:120px;display:flex;align-items:center;justify-content:center;text-align:center;";
                   hideBtn.innerHTML =
-                    '<i class="fa-solid fa-xmark" style="margin-right:6px;"></i><span>' +
+                    '<i class="fa-solid fa-xmark" style="margin-inline-end:6px;"></i><span>' +
                     lt("Close") +
                     "</span>";
                 }
@@ -11972,13 +12019,7 @@
                       btnEl.parentElement.removeChild(btnEl);
                     }
                   });
-                // Steam may take a moment to notice the new stplug-in entry. The
-                // SharedJS bridge waits for the app to appear, opens its Library
-                // page, then invokes Steam's native install-location wizard.
-                setTimeout(function () {
-                  if (overlay && overlay.parentElement) overlay.remove();
-                  openSteamInstallDialog(appid);
-                }, 450);
+                // Modal stays open until user clicks "Go to Game & Install" or "Close".
               }
               if (st.status === "failed") {
                 // Mark all APIs as not found when failed (unless they have error status)
@@ -12028,11 +12069,18 @@
                 // Hide Cancel button and update Hide to Close
                 const cancelBtn = overlay.querySelector(".luatools-cancel-btn");
                 if (cancelBtn) cancelBtn.style.display = "none";
+                const showFailedLicenseAction = isLicenseErrorPayload(
+                  st,
+                  st.error,
+                );
+                clearAddModalExtraButtons(overlay, {
+                  keepSettings: showFailedLicenseAction,
+                });
                 const hideBtn = overlay.querySelector(".luatools-hide-btn");
                 if (
                   hideBtn &&
                   hideBtn.parentElement &&
-                  isLicenseErrorPayload(st, st.error) &&
+                  showFailedLicenseAction &&
                   !hideBtn.parentElement.querySelector(
                     ".luatools-open-settings-btn",
                   )
@@ -12081,6 +12129,7 @@
                 if (status) status.textContent = lt("Cancelled");
                 const cancelBtn = overlay.querySelector(".luatools-cancel-btn");
                 if (cancelBtn) cancelBtn.style.display = "none";
+                clearAddModalExtraButtons(overlay);
                 const hideBtn = overlay.querySelector(".luatools-hide-btn");
                 if (hideBtn) {
                   hideBtn.style.display = "flex";

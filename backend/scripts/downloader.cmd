@@ -9,6 +9,7 @@ set "DEST="
 set "EXTRACT="
 set "STATE="
 set "ERR_LOG="
+set "FALLBACK_URL="
 
 for /f "usebackq delims=" %%A in ("%JOB_FILE%") do (
     if not defined URL (
@@ -21,6 +22,8 @@ for /f "usebackq delims=" %%A in ("%JOB_FILE%") do (
         set "STATE=%%A"
     ) else if not defined ERR_LOG (
         set "ERR_LOG=%%A"
+    ) else if not defined FALLBACK_URL (
+        set "FALLBACK_URL=%%A"
     )
 )
 
@@ -40,6 +43,11 @@ echo Please keep this window open until it closes automatically.
 
 "%SystemRoot%\System32\curl.exe" -fSL --connect-timeout 15 --max-time 180 -A "discord(dot)gg/luatools" "!URL!" -o "!DEST!" 2>"!ERR_LOG!"
 set "RC=!ERRORLEVEL!"
+if not "!RC!"=="0" if defined FALLBACK_URL (
+    echo Direct download failed ^(code !RC!^), retrying via GitHub mirror...
+    "%SystemRoot%\System32\curl.exe" -fSL --connect-timeout 15 --max-time 180 -A "discord(dot)gg/luatools" "!FALLBACK_URL!" -o "!DEST!" 2>>"!ERR_LOG!"
+    set "RC=!ERRORLEVEL!"
+)
 if not "!RC!"=="0" (
     echo {"status":"failed","stage":"download","code":!RC!}>"!STATE!"
     echo.

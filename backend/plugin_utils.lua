@@ -476,6 +476,18 @@ function utils.format_downloader_error(stage, code, detail)
     return "download_failed", "فشل التنزيل أو فك الضغط من المصدر"
 end
 
+function utils.get_github_mirror_url(url)
+    if type(url) ~= "string" then return nil end
+    local owner, repo, branch = url:match("^https://codeload%.github%.com/([^/]+)/([^/]+)/zip/refs/heads/(.+)$")
+    if owner and repo and branch then
+        return "https://ghfast.top/https://github.com/" .. owner .. "/" .. repo .. "/archive/refs/heads/" .. branch .. ".zip"
+    end
+    if url:sub(1, 19) == "https://github.com/" or url:sub(1, 34) == "https://raw.githubusercontent.com/" then
+        return "https://ghfast.top/" .. url
+    end
+    return nil
+end
+
 function utils.launch_downloader_job(job_prefix, url, dest_path, extract_dir, state_file)
     if type(url) ~= "string" or not (url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://") or url:find('["\r\n]') then
         error("Invalid download URL")
@@ -497,7 +509,12 @@ function utils.launch_downloader_job(job_prefix, url, dest_path, extract_dir, st
         if not fs.exists(script_path) then
             error("Missing downloader.cmd helper")
         end
-        local job_body = table.concat({ url, dest_path, extract_dir, state_file, err_log }, "\n") .. "\n"
+        local job_lines = { url, dest_path, extract_dir, state_file, err_log }
+        local fallback_url = utils.get_github_mirror_url(url)
+        if type(fallback_url) == "string" and fallback_url:sub(1, 8) == "https://" and not fallback_url:find('["\r\n]') then
+            table.insert(job_lines, fallback_url)
+        end
+        local job_body = table.concat(job_lines, "\n") .. "\n"
         local wrote_job, werr = utils.write_text(job_file, job_body)
         if not wrote_job then
             error("Failed to write downloader job: " .. tostring(werr))

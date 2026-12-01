@@ -22,6 +22,20 @@
             "enabled": true
         },
         {
+            "name": "ManiLua-Hub3",
+            "url": "https://codeload.github.com/manilua-hub/ManifestHub3/zip/refs/heads/<appid>",
+            "success_code": 200,
+            "unavailable_code": 404,
+            "enabled": true
+        },
+        {
+            "name": "SteamToolsApp-Hub",
+            "url": "https://codeload.github.com/steamtoolsapp/ManifestHub/zip/refs/heads/<appid>",
+            "success_code": 200,
+            "unavailable_code": 404,
+            "enabled": true
+        },
+        {
             "name": "Ryuu",
             "url": "https://generator.ryuu.lol/api/download/<appid>?file_type=manifest&auth_key=<apikey>",
             "success_code": 200,

@@ -349,6 +349,22 @@ local function _classify_http_status(status, unavailable_code, success_code)
     return false, "network_error", status
 end
 
+local function _probe_http_endpoint(probe_url, unavailable_code, success_code)
+    local resp = http_client.head(probe_url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
+    local head_code = resp and tonumber(resp.status) or 0
+    if not resp or head_code == 0 then
+        return false, "network_error", 0
+    elseif head_code == 405 or head_code == 501 then
+        local get_resp = http_client.get(probe_url, {
+            headers = { ["User-Agent"] = config.USER_AGENT, ["Range"] = "bytes=0-0" },
+            timeout = 5,
+        })
+        local get_code = get_resp and tonumber(get_resp.status) or 0
+        return _classify_http_status(get_code, unavailable_code, success_code)
+    end
+    return _classify_http_status(head_code, unavailable_code, success_code)
+end
+
 local function _check_api_available(api, appid, morrenus_api_key)
     local name = api.name or "Unknown"
     local template = api.url or ""
@@ -386,23 +402,200 @@ local function _check_api_available(api, appid, morrenus_api_key)
             available, reason, http_status = _classify_http_status(st_code, unavailable_code, success_code)
         end
     else
-        local resp = http_client.head(url, { headers = { ["User-Agent"] = config.USER_AGENT }, timeout = 5 })
-        local head_code = resp and tonumber(resp.status) or 0
-        if not resp or head_code == 0 then
-            available, reason, http_status = false, "network_error", 0
-        elseif head_code == 405 or head_code == 501 then
-            local get_resp = http_client.get(url, {
-                headers = { ["User-Agent"] = config.USER_AGENT, ["Range"] = "bytes=0-0" },
-                timeout = 5,
-            })
-            local get_code = get_resp and tonumber(get_resp.status) or 0
-            available, reason, http_status = _classify_http_status(get_code, unavailable_code, success_code)
-        else
-            available, reason, http_status = _classify_http_status(head_code, unavailable_code, success_code)
+        available, reason, http_status = _probe_http_endpoint(url, unavailable_code, success_code)
+        if not available and ((reason == "network_error" and http_status == 0) or (reason == "blocked_or_auth" and http_status == 403)) then
+            local mirror_url = utils.get_github_mirror_url(url)
+            if mirror_url then
+                local m_avail, m_reason, m_status = _probe_http_endpoint(mirror_url, unavailable_code, success_code)
+                if m_avail or m_reason == "not_found" then
+                    available, reason, http_status = m_avail, m_reason, m_status
+                    if m_avail then url = mirror_url end
+                end
+            end
         end
     end
 
     return { name = name, available = available, url = url, reason = reason, httpStatus = http_status }
+end
+
+local DEPOTKEYS_CACHE_TTL_SECONDS = 24 * 60 * 60
+local DEPOTKEYS_MIN_BYTES = 100001
+
+local function _valid_depotkeys_cache_size(path)
+    if not fs.exists(path) then return false end
+    if type(fs.file_size) == "function" then
+        local ok_s, sz = pcall(fs.file_size, path)
+        return ok_s and type(sz) == "number" and sz >= DEPOTKEYS_MIN_BYTES
+    end
+    local raw = m_utils.read_file(path)
+    return type(raw) == "string" and #raw >= DEPOTKEYS_MIN_BYTES
+end
+
+function downloads._ensure_depotkeys_cache()
+    local dest_root = utils.ensure_temp_download_dir()
+    local cache_path = fs.join(dest_root, "depotkeys_cache.json")
+    if _valid_depotkeys_cache_size(cache_path) then
+        local ts = fs.last_write_time(cache_path)
+        if type(ts) == "number" and (os.time() - ts) < DEPOTKEYS_CACHE_TTL_SECONDS then
+            return cache_path
+        end
+    end
+
+    local urls = type(config.DEPOTKEYS_URLS) == "table" and config.DEPOTKEYS_URLS or {
+        "https://api.993499094.xyz/depotkeys.json",
+        "https://raw.githubusercontent.com/SteamAutoCracks/ManifestHub/main/depotkeys.json",
+        "https://ghfast.top/https://raw.githubusercontent.com/SteamAutoCracks/ManifestHub/main/depotkeys.json",
+    }
+    local tmp_path = cache_path .. ".tmp"
+    local is_windows = m_utils.getenv("OS") == "Windows_NT"
+
+    for _, url in ipairs(urls) do
+        if type(url) == "string" and (url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://") and not url:find('["\r\n]') then
+            pcall(fs.remove, tmp_path)
+            local cmd
+            if is_windows then
+                cmd = string.format(
+                    '%%SystemRoot%%\\System32\\curl.exe -fsSL --connect-timeout 10 --max-time 45 -A "%s" "%s" -o "%s"',
+                    config.USER_AGENT, url, tmp_path
+                )
+            else
+                cmd = string.format(
+                    'curl -fsSL --connect-timeout 10 --max-time 45 -A "%s" "%s" -o "%s"',
+                    config.USER_AGENT, url, tmp_path
+                )
+            end
+            local out, status = m_utils.exec(cmd)
+            if out ~= nil and (status == nil or tonumber(status) == 0) and _valid_depotkeys_cache_size(tmp_path) then
+                pcall(fs.remove, cache_path)
+                local moved = type(os) == "table" and type(os.rename) == "function" and os.rename(tmp_path, cache_path)
+                if not moved and type(fs.copy) == "function" then
+                    local ok_cp, cp_res = pcall(fs.copy, tmp_path, cache_path, true)
+                    moved = ok_cp and cp_res ~= false and fs.exists(cache_path)
+                    pcall(fs.remove, tmp_path)
+                end
+                if moved or fs.exists(cache_path) then
+                    logger.log("DepotKeys: Refreshed depotkeys_cache.json from " .. url)
+                    return cache_path
+                end
+            end
+        end
+    end
+
+    pcall(fs.remove, tmp_path)
+    if _valid_depotkeys_cache_size(cache_path) then
+        return cache_path
+    end
+    return nil
+end
+
+function downloads._lookup_depot_keys(cache_path, depot_ids)
+    local out = {}
+    if type(cache_path) ~= "string" or type(depot_ids) ~= "table" or #depot_ids == 0 then
+        return out
+    end
+    local raw = m_utils.read_file(cache_path)
+    if type(raw) ~= "string" or #raw < 100 then
+        return out
+    end
+    local raw_len = #raw
+    for _, did_val in ipairs(depot_ids) do
+        local did = tostring(did_val or "")
+        if did:match("^%d+$") then
+            local token = '"' .. did .. '"'
+            local search_from = 1
+            while search_from <= raw_len do
+                local s, e = raw:find(token, search_from, true)
+                if not s then break end
+                local tail = raw:sub(e + 1, math.min(raw_len, e + 128))
+                local key_hex = tail:match('^%s*:%s*"([0-9a-fA-F]+)"')
+                if key_hex then
+                    out[did] = key_hex:lower()
+                    break
+                end
+                search_from = e + 1
+            end
+        end
+    end
+    return out
+end
+
+function downloads._resolve_depotkeys_fallback(appid)
+    local aid = tostring(appid or "")
+    if not aid:match("^%d+$") then return nil end
+    local info_base = config.STEAMCMD_INFO_URL or "https://api.steamcmd.net/v1/info/"
+    local ok_req, resp = pcall(http_client.get, info_base .. aid, { timeout = 8 })
+    if not ok_req or not resp or tonumber(resp.status) ~= 200 or type(resp.body) ~= "string" then
+        return nil
+    end
+    local clean_body = utils.strip_bom(resp.body)
+    if not utils.looks_like_json(clean_body) then return nil end
+    local data = utils.decode_json(clean_body)
+    local app_info = type(data) == "table" and type(data.data) == "table" and data.data[aid] or nil
+    local depots = type(app_info) == "table" and app_info.depots or nil
+    if type(depots) ~= "table" then return nil end
+
+    local depot_ids = {}
+    for k, _ in pairs(depots) do
+        local sk = tostring(k)
+        if sk:match("^%d+$") and not _is_shared_redist_depot(sk) then
+            table.insert(depot_ids, sk)
+        end
+    end
+    if #depot_ids == 0 then return nil end
+
+    local cache_path = downloads._ensure_depotkeys_cache()
+    if not cache_path then return nil end
+
+    local found = downloads._lookup_depot_keys(cache_path, depot_ids)
+    local pairs_list = {}
+    for _, did in ipairs(depot_ids) do
+        local key_hex = found[did]
+        if type(key_hex) == "string" and key_hex ~= "" then
+            table.insert(pairs_list, { depot = did, key = key_hex })
+        end
+    end
+    if #pairs_list == 0 then return nil end
+    table.sort(pairs_list, function(a, b) return tonumber(a.depot) < tonumber(b.depot) end)
+    return pairs_list
+end
+
+function downloads._install_from_depotkeys(appid, apiName)
+    local pairs_list = downloads._resolve_depotkeys_fallback(appid)
+    if not pairs_list or #pairs_list == 0 then
+        local msg = "depotkeys_unavailable: تعذّر العثور على مفاتيح فك التشفير عبر DepotKeys + SteamCMD"
+        _set_download_state(appid, { status = "failed", success = false, errorCode = "depotkeys_unavailable", error = msg })
+        return false, msg
+    end
+
+    local base_path = steam_utils.detect_steam_install_path()
+    local target_dir = fs.join(base_path, "config", "stplug-in")
+    if not fs.exists(target_dir) then fs.create_directories(target_dir) end
+    local target_lua = fs.join(target_dir, tostring(appid) .. ".lua")
+
+    local lines = {
+        "-- Generated by Akram's v9.1.7 DepotKeys + SteamCMD Fallback (BetterSteamTools MRC)",
+        "addappid(" .. tostring(appid) .. ")",
+    }
+    for _, item in ipairs(pairs_list) do
+        table.insert(lines, string.format('addappid(%s, 1, "%s")', item.depot, item.key))
+    end
+    local lua_text = table.concat(lines, "\n") .. "\n"
+
+    local wrote = m_utils.write_file(target_lua, lua_text) == true
+    if not wrote or not fs.exists(target_lua) then
+        local msg = "write_failed: تعذّر كتابة ملف التفعيل في مجلد Steam"
+        _set_download_state(appid, { status = "failed", success = false, errorCode = "write_failed", error = msg })
+        return false, msg
+    end
+
+    DOWNLOAD_STATE[appid] = {
+        status = "done",
+        success = true,
+        api = apiName or "DepotKeys + SteamCMD (Fallback)",
+        installedPath = target_lua,
+    }
+    logger.log("DepotKeys: Generated fallback lua -> " .. target_lua .. " (" .. tostring(#pairs_list) .. " depots)")
+    return true
 end
 
 function downloads.start_add_via_luatools_from_url(appid, url, apiName)
@@ -416,6 +609,21 @@ function downloads.start_add_via_luatools_from_url(appid, url, apiName)
         return { success = true, already = true }
     end
     DOWNLOAD_STATE[appid] = {}
+
+    if type(url) == "string" and url:sub(1, 12) == "depotkeys://" then
+        _set_download_state(appid, { status = "processing", currentApi = apiName or "DepotKeys + SteamCMD (Fallback)" })
+        local ok_dk, installed, err_dk = pcall(downloads._install_from_depotkeys, appid, apiName)
+        if not ok_dk then
+            local msg = tostring(installed)
+            _set_download_state(appid, { status = "failed", success = false, error = msg })
+            return { success = false, error = msg }
+        end
+        if not installed then
+            return { success = false, error = err_dk or "DepotKeys fallback failed" }
+        end
+        return { success = true }
+    end
+
     _set_download_state(appid, { status = "downloading", currentApi = apiName, bytesRead = 0, totalBytes = 0 })
 
     local ok, res = pcall(function()
@@ -448,10 +656,7 @@ function downloads.start_add_via_luatools(appid)
     _set_download_state(appid, { status = "queued", bytesRead = 0, totalBytes = 0 })
 
     local apis = api_manifest.load_api_manifest()
-    if not apis or #apis == 0 then
-        _set_download_state(appid, { status = "failed", error = "No APIs available" })
-        return { success = true }
-    end
+    if not apis then apis = {} end
 
     local dest_root = utils.ensure_temp_download_dir()
     local dest_path = fs.join(dest_root, tostring(appid) .. ".zip")
@@ -477,6 +682,10 @@ function downloads.start_add_via_luatools(appid)
             end
         end
         if not target_url then
+            local ok_dk, installed = pcall(downloads._install_from_depotkeys, appid, "DepotKeys + SteamCMD (Fallback)")
+            if ok_dk and installed then
+                return
+            end
             if blocked_count > 0 and blocked_count >= not_found_count then
                 error("network: تعذّر الوصول إلى المصادر (قد يكون محجوبًا من مزود الإنترنت أو برنامج الحماية)")
             end
@@ -503,9 +712,7 @@ function downloads.check_apis_for_app(appid)
     if not appid then return { success = false, error = "Invalid appid" } end
 
     local apis = api_manifest.load_api_manifest()
-    if not apis or #apis == 0 then
-        return { success = true, results = {}, networkBlocked = false }
-    end
+    if not apis then apis = {} end
 
     local results = {}
     local morrenus_api_key = settings_manager.get_morrenus_api_key()
@@ -528,6 +735,20 @@ function downloads.check_apis_for_app(appid)
                 url = checked.available and checked.url or nil,
                 reason = checked.reason,
                 httpStatus = checked.httpStatus,
+            })
+        end
+    end
+
+    if not any_available then
+        local ok_dk, dk_pairs = pcall(downloads._resolve_depotkeys_fallback, appid)
+        if ok_dk and type(dk_pairs) == "table" and #dk_pairs > 0 then
+            any_available = true
+            table.insert(results, {
+                name = "DepotKeys + SteamCMD (Fallback)",
+                available = true,
+                url = "depotkeys://" .. tostring(appid),
+                reason = "ok",
+                httpStatus = 200,
             })
         end
     end

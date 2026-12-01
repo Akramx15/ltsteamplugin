@@ -130,6 +130,7 @@
     "You have exceeded your daily download limit. Please wait until tomorrow for more uses, or upgrade your plan on the Morrenus website.": "You have exceeded your daily download limit. Please wait until tomorrow for more uses, or upgrade your plan on the Morrenus website.",
     "Your Morrenus API key is invalid or expired. Please check your key in the settings or regenerate it on the Morrenus website.": "Your Morrenus API key is invalid or expired. Please check your key in the settings or regenerate it on the Morrenus website.",
     "activation.partialWarning": "Manifests incomplete on disk ({have}/{need}). Click to repair/re-add.",
+    "add.goToGame": "Go to Game & Install",
     "bigpicture.mouseTip": "To use mouse mode in Steam: Guide Button + Right Joystick, click with RB",
     "common.alert.ok": "OK",
     "common.appName": "LuaTools",
