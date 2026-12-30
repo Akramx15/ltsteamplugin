@@ -31,6 +31,7 @@ function api_manifest.fetch_remote_manifest()
         config.API_MANIFEST_URL,
         config.API_MANIFEST_PROXY_URL,
         config.API_MANIFEST_MIRROR_URL,
+        config.API_MANIFEST_MIRROR2_URL,
     }
     for _, url in ipairs(urls) do
         if type(url) == "string" and url ~= "" then
@@ -51,58 +52,77 @@ function api_manifest.fetch_remote_manifest()
     return nil
 end
 
+local function _api_entries_equal(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    local key_a = a.api_key ~= nil and tostring(a.api_key) or nil
+    local key_b = b.api_key ~= nil and tostring(b.api_key) or nil
+    return tostring(a.name or "Unknown") == tostring(b.name or "Unknown")
+        and tostring(a.url or "") == tostring(b.url or "")
+        and (tonumber(a.success_code) or 200) == (tonumber(b.success_code) or 200)
+        and (tonumber(a.unavailable_code) or 404) == (tonumber(b.unavailable_code) or 404)
+        and key_a == key_b
+        and (a.enabled ~= false) == (b.enabled ~= false)
+end
+
 function api_manifest.merge_remote_apis(local_data, remote_data)
     local out = { api_list = {} }
-    local changed = false
     local local_list = (type(local_data) == "table" and type(local_data.api_list) == "table") and local_data.api_list or {}
     local remote_list = (type(remote_data) == "table" and type(remote_data.api_list) == "table") and remote_data.api_list or {}
 
-    local remote_by_key = {}
+    local remote_keys = {}
     for _, r in ipairs(remote_list) do
         if type(r) == "table" and type(r.name) == "string" and r.name ~= "" then
-            remote_by_key[r.name:lower()] = r
+            remote_keys[r.name:lower()] = true
         end
     end
 
-    local seen = {}
+    local local_by_key = {}
+    local seen_custom = {}
     for _, item in ipairs(local_list) do
         if type(item) == "table" and type(item.name) == "string" and item.name ~= "" then
             local key = item.name:lower()
-            seen[key] = true
-            local merged_item = clone_api_entry(item)
-            local remote_match = remote_by_key[key]
-            if remote_match then
-                local r_url = tostring(remote_match.url or "")
-                if r_url ~= "" and merged_item.url ~= r_url then
-                    merged_item.url = r_url
-                    changed = true
-                end
-                local r_ok = tonumber(remote_match.success_code)
-                if r_ok and merged_item.success_code ~= r_ok then
-                    merged_item.success_code = r_ok
-                    changed = true
-                end
-                local r_unavail = tonumber(remote_match.unavailable_code)
-                if r_unavail and merged_item.unavailable_code ~= r_unavail then
-                    merged_item.unavailable_code = r_unavail
-                    changed = true
-                end
-                if remote_match.api_key ~= nil and merged_item.api_key == nil then
-                    merged_item.api_key = tostring(remote_match.api_key)
-                    changed = true
-                end
+            if not local_by_key[key] then
+                local_by_key[key] = item
             end
-            table.insert(out.api_list, merged_item)
+            if not remote_keys[key] and not seen_custom[key] then
+                seen_custom[key] = true
+                table.insert(out.api_list, clone_api_entry(item))
+            end
         end
     end
 
+    local seen_remote = {}
     for _, r in ipairs(remote_list) do
         if type(r) == "table" and type(r.name) == "string" and r.name ~= "" then
             local key = r.name:lower()
-            if not seen[key] then
-                seen[key] = true
-                table.insert(out.api_list, clone_api_entry(r))
+            if not seen_remote[key] then
+                seen_remote[key] = true
+                local local_match = local_by_key[key]
+                if local_match then
+                    local merged_item = clone_api_entry(local_match)
+                    local r_url = tostring(r.url or "")
+                    if r_url ~= "" then merged_item.url = r_url end
+                    local r_ok = tonumber(r.success_code)
+                    if r_ok then merged_item.success_code = r_ok end
+                    local r_unavail = tonumber(r.unavailable_code)
+                    if r_unavail then merged_item.unavailable_code = r_unavail end
+                    if r.api_key ~= nil and merged_item.api_key == nil then
+                        merged_item.api_key = tostring(r.api_key)
+                    end
+                    table.insert(out.api_list, merged_item)
+                else
+                    table.insert(out.api_list, clone_api_entry(r))
+                end
+            end
+        end
+    end
+
+    local changed = (#out.api_list ~= #local_list)
+    if not changed then
+        for i = 1, #out.api_list do
+            if not _api_entries_equal(out.api_list[i], local_list[i]) then
                 changed = true
+                break
             end
         end
     end

@@ -1,6 +1,20 @@
 {
     "api_list": [
         {
+            "name": "dc190-ManifestHub",
+            "url": "https://codeload.github.com/dc190/ManifestHub/zip/refs/heads/<appid>",
+            "success_code": 200,
+            "unavailable_code": 404,
+            "enabled": true
+        },
+        {
+            "name": "Akramx15-ManifestHub",
+            "url": "https://codeload.github.com/Akramx15/ManifestHub/zip/refs/heads/<appid>",
+            "success_code": 200,
+            "unavailable_code": 404,
+            "enabled": true
+        },
+        {
             "name": "ManifestHub3",
             "url": "https://codeload.github.com/steamtools-games/ManifestHub3/zip/refs/heads/<appid>",
             "success_code": 200,
@@ -15,8 +29,8 @@
             "enabled": true
         },
         {
-            "name": "dc190-ManifestHub",
-            "url": "https://codeload.github.com/dc190/ManifestHub/zip/refs/heads/<appid>",
+            "name": "Nsymptotic-ManifestHub2",
+            "url": "https://codeload.github.com/Nsymptotic/ManifestHub2/zip/refs/heads/<appid>",
             "success_code": 200,
             "unavailable_code": 404,
             "enabled": true

@@ -7,7 +7,7 @@
   "use strict";
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.9";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.2.0";
   }
 
   // Inject gamepad navigation CSS
@@ -674,14 +674,14 @@
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
     window.__LUATOOLS_LOADED__ = true;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.1.9";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.2.0";
   }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
-  const FALLBACK_PLUGIN_VERSION = "9.1.9";
+  const FALLBACK_PLUGIN_VERSION = "9.2.0";
 
   function getPluginVersionText() {
     try {

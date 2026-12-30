@@ -480,10 +480,10 @@ function utils.get_github_mirror_url(url)
     if type(url) ~= "string" then return nil end
     local owner, repo, branch = url:match("^https://codeload%.github%.com/([^/]+)/([^/]+)/zip/refs/heads/(.+)$")
     if owner and repo and branch then
-        return "https://ghfast.top/https://github.com/" .. owner .. "/" .. repo .. "/archive/refs/heads/" .. branch .. ".zip"
+        return "https://gh-proxy.org/https://github.com/" .. owner .. "/" .. repo .. "/archive/refs/heads/" .. branch .. ".zip"
     end
     if url:sub(1, 19) == "https://github.com/" or url:sub(1, 34) == "https://raw.githubusercontent.com/" then
-        return "https://ghfast.top/" .. url
+        return "https://gh-proxy.org/" .. url
     end
     return nil
 end
