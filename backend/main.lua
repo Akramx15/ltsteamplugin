@@ -20,6 +20,7 @@ local fixes            = require("fixes")
 local settings_manager = require("settings.manager")
 local auto_update      = require("auto_update")
 local license          = require("license")
+local doctor           = require("doctor")
 
 -- ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -1009,6 +1010,15 @@ local function _count_stale_temp_dl()
     return stale
 end
 
+local function _safe_arr(t)
+    return (type(t) == "table" and #t > 0) and t or "__EMPTY_ARRAY__"
+end
+
+local function _encode_with_empty_arrays(payload)
+    local encoded = json_ok(payload)
+    return encoded:gsub('"__EMPTY_ARRAY__"', '[]')
+end
+
 function GetDiagnosticsSummary()
     local ok, payload = pcall(function()
         local plugin_ver = utils.get_plugin_version()
@@ -1029,6 +1039,32 @@ function GetDiagnosticsSummary()
         local vc = _detect_vcredist()
         local stale_count = _count_stale_temp_dl()
 
+        local doc_ok, doc = pcall(doctor.quick_audit, steam_dir)
+        if not doc_ok or type(doc) ~= "table" then
+            doc = {
+                writable = { stplugin = false, depotcache = false },
+                luas = { total = 0, pinned = 0, unpinned = 0, syntaxErrorCount = 0, syntaxErrors = {} },
+                brokenApps = {},
+                healthy = false,
+            }
+        end
+        local broken_ids = {}
+        for _, b in ipairs(doc.brokenApps or {}) do
+            broken_ids[#broken_ids + 1] = tostring(b.appid)
+        end
+        local doc_json = {
+            writable = doc.writable,
+            luas = {
+                total = doc.luas and doc.luas.total or 0,
+                pinned = doc.luas and doc.luas.pinned or 0,
+                unpinned = doc.luas and doc.luas.unpinned or 0,
+                syntaxErrorCount = doc.luas and doc.luas.syntaxErrorCount or 0,
+                syntaxErrors = _safe_arr(doc.luas and doc.luas.syntaxErrors),
+            },
+            brokenApps = _safe_arr(doc.brokenApps),
+            healthy = doc.healthy == true,
+        }
+
         local summary_lines = {
             string.format("Plugin: Akram's v%s | Millennium: %s", plugin_ver, mill_ver),
             string.format("Steam: %s", steam_dir ~= "" and steam_dir or "NOT_FOUND"),
@@ -1043,6 +1079,11 @@ function GetDiagnosticsSummary()
             string.format("Env: vcredist(x64=%s,x86=%s) conflicts=[%s]",
                 tostring(vc.x64), tostring(vc.x86), table.concat(conflicts, ",")),
             string.format("TempDL stale artifacts: %d", stale_count),
+            string.format("Doctor: write(st=%s,dc=%s) luas(total=%d,pin=%d,unpin=%d,synErr=%d) accessDenied=[%s]",
+                tostring(doc_json.writable and doc_json.writable.stplugin),
+                tostring(doc_json.writable and doc_json.writable.depotcache),
+                doc_json.luas.total, doc_json.luas.pinned, doc_json.luas.unpinned, doc_json.luas.syntaxErrorCount,
+                table.concat(broken_ids, ",")),
         }
         local summary_text = _scrub_secrets(table.concat(summary_lines, "\n"))
 
@@ -1059,8 +1100,9 @@ function GetDiagnosticsSummary()
             },
             betterSteamTools = bst,
             vcRedist = vc,
-            conflictingPlugins = (#conflicts > 0) and conflicts or "__EMPTY_ARRAY__",
+            conflictingPlugins = _safe_arr(conflicts),
             tempDlStaleCount = stale_count,
+            doctor = doc_json,
             summaryText = summary_text,
         }
     end)
@@ -1068,8 +1110,117 @@ function GetDiagnosticsSummary()
         logger.warn("GetDiagnosticsSummary failed: " .. tostring(payload))
         return json_err(payload)
     end
-    local encoded = json_ok(payload)
-    return encoded:gsub('"__EMPTY_ARRAY__"', '[]')
+    return _encode_with_empty_arrays(payload)
+end
+
+function RunSystemDoctor()
+    local ok, payload = pcall(function()
+        local steam_dir = steam_utils.detect_steam_install_path() or ""
+        local res = doctor.run_full_doctor(steam_dir)
+        local plugin_ver = utils.get_plugin_version()
+        local ok_mv, mv = pcall(millennium.version)
+        local mill_ver = ok_mv and tostring(mv or "") or "unknown"
+        local bst, loaders, legacy_dlls = _detect_bst_diagnostics(steam_dir)
+        local conflicts = _detect_conflicting_plugins(steam_dir)
+        local vc = _detect_vcredist()
+        local stale_count = _count_stale_temp_dl()
+        local lic_ok, lic_reason = license.is_active()
+        local raw_hw = license.hwid()
+        local hwid_hint = ""
+        if type(raw_hw) == "string" and #raw_hw >= 4 and raw_hw ~= "UNKNOWN" then
+            hwid_hint = "****-****-****-" .. raw_hw:sub(-4)
+        end
+
+        local header_lines = {
+            string.format("Plugin: Akram's v%s | Millennium: %s", plugin_ver, mill_ver),
+            string.format("Steam: %s", steam_dir ~= "" and steam_dir or "NOT_FOUND"),
+            string.format("License: active=%s reason=%s hwid=%s",
+                tostring(lic_ok), tostring(lic_reason), hwid_hint ~= "" and hwid_hint or "UNKNOWN"),
+            string.format("BST: dll=%s (%dB) loaders=[%s] legacy=[%s] toml=%s healthy=%s",
+                tostring(bst.dllExists), bst.dllSize,
+                table.concat(loaders, ","), table.concat(legacy_dlls, ","),
+                bst.tomlStatus, tostring(bst.healthy)),
+            string.format("Env: vcredist(x64=%s,x86=%s) conflicts=[%s] tempDlStale=%d",
+                tostring(vc.x64), tostring(vc.x86), table.concat(conflicts, ","), stale_count),
+            tostring(res.summaryText or ""),
+        }
+        local combined_summary = _scrub_secrets(table.concat(header_lines, "\n"))
+
+        local audit_src = res.audit or {}
+        local luas_src = audit_src.luas or {}
+        return {
+            success = true,
+            pluginVersion = plugin_ver,
+            millenniumVersion = mill_ver,
+            verdict = tostring(res.verdict or "ok"),
+            audit = {
+                writable = audit_src.writable or { stplugin = false, depotcache = false },
+                luas = {
+                    total = luas_src.total or 0,
+                    pinned = luas_src.pinned or 0,
+                    unpinned = luas_src.unpinned or 0,
+                    syntaxErrorCount = luas_src.syntaxErrorCount or 0,
+                    syntaxErrors = _safe_arr(luas_src.syntaxErrors),
+                },
+                brokenApps = _safe_arr(audit_src.brokenApps),
+                healthy = audit_src.healthy == true,
+            },
+            proxy = res.proxy or { enabled = false, server = "", autoConfigUrl = "" },
+            vpnProcesses = _safe_arr(res.vpnProcesses),
+            disk = res.disk or { drive = "", freeGb = -1, lowDisk = false },
+            hosts = _safe_arr(res.hosts),
+            unreachableHosts = _safe_arr(res.unreachableHosts),
+            clock = res.clock or { warn = false, sourceHost = "" },
+            summaryText = combined_summary,
+        }
+    end)
+    if not ok then
+        logger.warn("RunSystemDoctor failed: " .. tostring(payload))
+        return json_err(payload)
+    end
+    return _encode_with_empty_arrays(payload)
+end
+
+function PinBrokenApps(appids, contentScriptQuery)
+    local deny = license_guard()
+    if deny then return deny end
+
+    local ok, payload = pcall(function()
+        local raw = appids
+        if type(appids) == "table" and appids.appids ~= nil then
+            raw = appids.appids
+        end
+        local list = {}
+        if type(raw) == "string" then
+            local clean = utils.strip_bom(raw)
+            if utils.looks_like_json(clean) then
+                local ok_j, decoded = pcall(cjson.decode, clean)
+                if ok_j and type(decoded) == "table" then
+                    list = decoded
+                end
+            else
+                for id in clean:gmatch("%d+") do
+                    list[#list + 1] = id
+                end
+            end
+        elseif type(raw) == "table" then
+            list = raw
+        end
+        local steam_dir = steam_utils.detect_steam_install_path() or ""
+        local res = doctor.pin_broken_apps(steam_dir, list)
+        return {
+            success = res.success == true,
+            error = res.error,
+            fixed = _safe_arr(res.fixed),
+            skipped = _safe_arr(res.skipped),
+            backupDir = res.backupDir or "",
+        }
+    end)
+    if not ok then
+        logger.warn("PinBrokenApps failed: " .. tostring(payload))
+        return json_err(payload)
+    end
+    return _encode_with_empty_arrays(payload)
 end
 
 function GetThemes()

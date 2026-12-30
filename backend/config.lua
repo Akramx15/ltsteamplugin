@@ -17,6 +17,7 @@ local config = {
     API_MANIFEST_PROXY_URL = "https://cdn.jsdelivr.net/gh/Akramx15/ltsteamplugin@main/backend/api.json",
     API_MANIFEST_MIRROR_URL = "https://gh-proxy.org/https://raw.githubusercontent.com/Akramx15/ltsteamplugin/main/backend/api.json",
     API_MANIFEST_MIRROR2_URL = "https://gh-proxy.com/https://raw.githubusercontent.com/Akramx15/ltsteamplugin/main/backend/api.json",
+    API_MANIFEST_MIRROR3_URL = "https://ghproxy.net/https://raw.githubusercontent.com/Akramx15/ltsteamplugin/main/backend/api.json",
     API_SYNC_INTERVAL_SECONDS = 6 * 60 * 60,
     DEPOTKEYS_URLS = {
         "https://api.993499094.xyz/depotkeys.json",
@@ -25,6 +26,7 @@ local config = {
         "https://raw.githubusercontent.com/SteamAutoCracks/ManifestHub/main/depotkeys.json",
         "https://gh-proxy.org/https://raw.githubusercontent.com/dc190/ManifestHub/main/depotkeys.json",
         "https://gh-proxy.com/https://raw.githubusercontent.com/dc190/ManifestHub/main/depotkeys.json",
+        "https://ghproxy.net/https://raw.githubusercontent.com/dc190/ManifestHub/main/depotkeys.json",
     },
     STEAMCMD_INFO_URL = "https://api.steamcmd.net/v1/info/",
     API_JSON_FILE = "api.json",

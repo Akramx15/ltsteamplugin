@@ -32,6 +32,7 @@ function api_manifest.fetch_remote_manifest()
         config.API_MANIFEST_PROXY_URL,
         config.API_MANIFEST_MIRROR_URL,
         config.API_MANIFEST_MIRROR2_URL,
+        config.API_MANIFEST_MIRROR3_URL,
     }
     for _, url in ipairs(urls) do
         if type(url) == "string" and url ~= "" then

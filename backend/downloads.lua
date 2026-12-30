@@ -448,6 +448,7 @@ function downloads._ensure_depotkeys_cache()
         "https://raw.githubusercontent.com/SteamAutoCracks/ManifestHub/main/depotkeys.json",
         "https://gh-proxy.org/https://raw.githubusercontent.com/dc190/ManifestHub/main/depotkeys.json",
         "https://gh-proxy.com/https://raw.githubusercontent.com/dc190/ManifestHub/main/depotkeys.json",
+        "https://ghproxy.net/https://raw.githubusercontent.com/dc190/ManifestHub/main/depotkeys.json",
     }
     local tmp_path = cache_path .. ".tmp"
     local is_windows = m_utils.getenv("OS") == "Windows_NT"

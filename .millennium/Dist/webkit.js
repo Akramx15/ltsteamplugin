@@ -10,7 +10,7 @@
   "use strict";
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.2.0";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.3.0";
   }
 
   // Inject gamepad navigation CSS
@@ -677,14 +677,14 @@
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
     window.__LUATOOLS_LOADED__ = true;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.2.0";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.3.0";
   }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
-  const FALLBACK_PLUGIN_VERSION = "9.2.0";
+  const FALLBACK_PLUGIN_VERSION = "9.3.0";
 
   function getPluginVersionText() {
     try {
@@ -4307,6 +4307,10 @@
       loading: true,
       data: null,
       error: "",
+      doctorLoading: false,
+      doctorFull: null,
+      doctorError: "",
+      pinning: false,
     };
 
     function buildFallbackDiagnosticsText() {
@@ -4319,6 +4323,119 @@
         "Mode: " + (window.__LUATOOLS_IS_BIG_PICTURE__ ? "BigPicture" : "Desktop"),
         "URL: " + String(window.location.href || ""),
       ].join("\n");
+    }
+
+    function runFullSystemDoctor() {
+      if (diagState.doctorLoading) return;
+      if (
+        typeof Millennium === "undefined" ||
+        typeof Millennium.callServerMethod !== "function"
+      ) {
+        diagState.doctorError = t(
+          "diagnostics.doctor.failed",
+          "System Doctor check failed",
+        );
+        if (overlay.isConnected) ensureDiagnosticsCard();
+        return;
+      }
+      diagState.doctorLoading = true;
+      diagState.doctorError = "";
+      if (overlay.isConnected) ensureDiagnosticsCard();
+      Promise.resolve(
+        Millennium.callServerMethod("luatools", "RunSystemDoctor", {
+          contentScriptQuery: "",
+        }),
+      )
+        .then(function (res) {
+          const payload = typeof res === "string" ? JSON.parse(res) : res;
+          diagState.doctorLoading = false;
+          if (payload && payload.success) {
+            diagState.doctorFull = payload;
+            diagState.doctorError = "";
+            setStatus(
+              t("diagnostics.doctor.done", "Doctor check completed"),
+              "#8bc34a",
+            );
+          } else {
+            diagState.doctorError =
+              (payload && payload.error) ||
+              t("diagnostics.doctor.failed", "System Doctor check failed");
+            setStatus(diagState.doctorError, "#ff5c5c");
+          }
+          if (overlay.isConnected) ensureDiagnosticsCard();
+        })
+        .catch(function () {
+          diagState.doctorLoading = false;
+          diagState.doctorError = t(
+            "diagnostics.doctor.failed",
+            "System Doctor check failed",
+          );
+          setStatus(diagState.doctorError, "#ff5c5c");
+          if (overlay.isConnected) ensureDiagnosticsCard();
+        });
+    }
+
+    function runPinBrokenApps(pinnableIds) {
+      if (diagState.pinning) return;
+      if (
+        typeof Millennium === "undefined" ||
+        typeof Millennium.callServerMethod !== "function"
+      ) {
+        setStatus(
+          t("diagnostics.unavailable", "Diagnostics unavailable"),
+          "#ff5c5c",
+        );
+        return;
+      }
+      diagState.pinning = true;
+      if (overlay.isConnected) ensureDiagnosticsCard();
+      Promise.resolve(
+        Millennium.callServerMethod("luatools", "PinBrokenApps", {
+          appids: JSON.stringify(pinnableIds || []),
+          contentScriptQuery: "",
+        }),
+      )
+        .then(function (res) {
+          const payload = typeof res === "string" ? JSON.parse(res) : res;
+          diagState.pinning = false;
+          if (payload && payload.success) {
+            const fixedCount = Array.isArray(payload.fixed)
+              ? payload.fixed.length
+              : 0;
+            if (fixedCount > 0) {
+              const msg = t(
+                "diagnostics.doctor.pinSuccess",
+                "Pinned {count} app(s) — restart Steam",
+              ).replace("{count}", String(fixedCount));
+              setStatus(msg, "#8bc34a");
+            } else {
+              setStatus(
+                t(
+                  "diagnostics.doctor.pinNone",
+                  "No pinnable apps found in depotcache",
+                ),
+                "#ffd54f",
+              );
+            }
+            diagState.doctorFull = null;
+            loadDiagnosticsSummary();
+          } else {
+            setStatus(
+              (payload && payload.error) ||
+                t("diagnostics.doctor.failed", "System Doctor check failed"),
+              "#ff5c5c",
+            );
+            if (overlay.isConnected) ensureDiagnosticsCard();
+          }
+        })
+        .catch(function () {
+          diagState.pinning = false;
+          setStatus(
+            t("diagnostics.doctor.failed", "System Doctor check failed"),
+            "#ff5c5c",
+          );
+          if (overlay.isConnected) ensureDiagnosticsCard();
+        });
     }
 
     function ensureDiagnosticsCard() {
@@ -4350,6 +4467,28 @@
         t("diagnostics.title", "System & BetterSteamTools Status") +
         "</span>";
 
+      const actionsRow = document.createElement("div");
+      actionsRow.style.cssText =
+        "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+
+      const doctorBtn = document.createElement("button");
+      doctorBtn.type = "button";
+      doctorBtn.id = "lt-settings-run-doctor";
+      doctorBtn.className = "Focusable";
+      doctorBtn.tabIndex = 0;
+      doctorBtn.disabled = diagState.doctorLoading;
+      doctorBtn.style.cssText = `display:inline-flex;align-items:center;gap:6px;padding:6px 12px;background:rgba(${c.rgbString},0.18);border:1px solid ${c.accent};border-radius:8px;color:${c.text};font-size:12px;font-weight:600;cursor:pointer;transition:all 0.2s ease;`;
+      doctorBtn.innerHTML =
+        '<i class="fa-solid fa-stethoscope"></i><span>' +
+        (diagState.doctorLoading
+          ? t("diagnostics.doctor.running", "Scanning...")
+          : t("diagnostics.doctor.run", "Run Doctor")) +
+        "</span>";
+      doctorBtn.onclick = function (e) {
+        e.preventDefault();
+        runFullSystemDoctor();
+      };
+
       const copyBtn = document.createElement("a");
       copyBtn.id = "lt-settings-copy-diag";
       copyBtn.href = "#";
@@ -4364,6 +4503,7 @@
       copyBtn.onclick = function (e) {
         e.preventDefault();
         const textToCopy =
+          (diagState.doctorFull && diagState.doctorFull.summaryText) ||
           (diagState.data && diagState.data.summaryText) ||
           buildFallbackDiagnosticsText();
         copyDiagnosticsToClipboard(textToCopy)
@@ -4385,8 +4525,10 @@
           });
       };
 
+      actionsRow.appendChild(doctorBtn);
+      actionsRow.appendChild(copyBtn);
       topRow.appendChild(heading);
-      topRow.appendChild(copyBtn);
+      topRow.appendChild(actionsRow);
       card.appendChild(topRow);
 
       const badgesRow = document.createElement("div");
@@ -4525,6 +4667,186 @@
           badgesRow.appendChild(
             makeBadge("temp_dl: " + d.tempDlStaleCount, "warn"),
           );
+        }
+
+        const docAudit =
+          (diagState.doctorFull && diagState.doctorFull.audit) ||
+          d.doctor ||
+          null;
+        if (docAudit) {
+          const wr = docAudit.writable || {};
+          if (wr.stplugin === false || wr.depotcache === false) {
+            const badDirs = [
+              wr.stplugin === false ? "stplug-in" : "",
+              wr.depotcache === false ? "depotcache" : "",
+            ]
+              .filter(Boolean)
+              .join(", ");
+            badgesRow.appendChild(
+              makeBadge(
+                t("diagnostics.doctor.writableBad", "Missing write permission") +
+                  " (" +
+                  badDirs +
+                  ")",
+                "bad",
+              ),
+            );
+          }
+
+          if (docAudit.luas) {
+            const l = docAudit.luas;
+            badgesRow.appendChild(
+              makeBadge(
+                t(
+                  "diagnostics.doctor.luaSummary",
+                  "Lua: {total} ({pinned} pinned / {unpinned} unpinned)",
+                )
+                  .replace("{total}", String(l.total || 0))
+                  .replace("{pinned}", String(l.pinned || 0))
+                  .replace("{unpinned}", String(l.unpinned || 0)),
+                "info",
+              ),
+            );
+            if (Number(l.syntaxErrorCount) > 0) {
+              badgesRow.appendChild(
+                makeBadge(
+                  t(
+                    "diagnostics.doctor.luaSyntaxWarn",
+                    "Lua syntax issues: {count}",
+                  ).replace("{count}", String(l.syntaxErrorCount)),
+                  "warn",
+                ),
+              );
+            }
+          }
+
+          const broken = Array.isArray(docAudit.brokenApps)
+            ? docAudit.brokenApps
+            : [];
+          if (broken.length > 0) {
+            const previewIds = broken
+              .slice(0, 4)
+              .map(function (b) {
+                return String(b.appid);
+              })
+              .join(", ");
+            const suffix =
+              broken.length > 4 ? " +" + String(broken.length - 4) : "";
+            badgesRow.appendChild(
+              makeBadge(
+                t(
+                  "diagnostics.doctor.accessDenied",
+                  "Access Denied in Steam log",
+                ) +
+                  ": [" +
+                  previewIds +
+                  suffix +
+                  "]",
+                "bad",
+              ),
+            );
+
+            const pinnableIds = broken
+              .filter(function (b) {
+                return b && b.canPin === true;
+              })
+              .map(function (b) {
+                return String(b.appid);
+              });
+            if (pinnableIds.length > 0) {
+              const pinBtn = document.createElement("button");
+              pinBtn.type = "button";
+              pinBtn.id = "lt-settings-pin-broken";
+              pinBtn.className = "Focusable";
+              pinBtn.tabIndex = 0;
+              pinBtn.disabled = diagState.pinning;
+              pinBtn.style.cssText =
+                "display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer;background:rgba(255,193,7,0.18);color:#ffd54f;border:1px solid rgba(255,193,7,0.5);";
+              pinBtn.textContent = diagState.pinning
+                ? t("diagnostics.doctor.pinning", "Pinning...")
+                : t("diagnostics.doctor.pinBtn", "Auto-Fix (Pin)") +
+                  " (" +
+                  String(pinnableIds.length) +
+                  ")";
+              pinBtn.onclick = function (e) {
+                e.preventDefault();
+                runPinBrokenApps(pinnableIds);
+              };
+              badgesRow.appendChild(pinBtn);
+            }
+          }
+        }
+
+        if (diagState.doctorFull) {
+          const df = diagState.doctorFull;
+          if (df.disk && Number(df.disk.freeGb) >= 0) {
+            badgesRow.appendChild(
+              makeBadge(
+                df.disk.lowDisk
+                  ? t(
+                      "diagnostics.doctor.lowDisk",
+                      "Low disk space: {gb} GB",
+                    ).replace("{gb}", String(df.disk.freeGb))
+                  : (df.disk.drive || "Disk") + " " + df.disk.freeGb + " GB",
+                df.disk.lowDisk ? "warn" : "ok",
+              ),
+            );
+          }
+          if (df.proxy && df.proxy.enabled) {
+            badgesRow.appendChild(
+              makeBadge(
+                t("diagnostics.doctor.proxyActive", "System proxy active") +
+                  (df.proxy.server ? " (" + df.proxy.server + ")" : ""),
+                "info",
+              ),
+            );
+          }
+          if (Array.isArray(df.vpnProcesses) && df.vpnProcesses.length > 0) {
+            badgesRow.appendChild(
+              makeBadge(
+                t("diagnostics.doctor.vpnActive", "VPN/DPI bypass active") +
+                  ": [" +
+                  df.vpnProcesses.join(", ") +
+                  "]",
+                "info",
+              ),
+            );
+          }
+          const unreach = Array.isArray(df.unreachableHosts)
+            ? df.unreachableHosts
+            : [];
+          const hostsList = Array.isArray(df.hosts) ? df.hosts : [];
+          if (unreach.length > 0) {
+            badgesRow.appendChild(
+              makeBadge(
+                t("diagnostics.doctor.hostsBlocked", "Unreachable hosts") +
+                  ": [" +
+                  unreach.join(", ") +
+                  "]",
+                "bad",
+              ),
+            );
+          } else if (hostsList.length > 0) {
+            badgesRow.appendChild(
+              makeBadge(
+                t("diagnostics.doctor.hostsOk", "All 6 hosts reachable"),
+                "ok",
+              ),
+            );
+          }
+          if (df.clock && df.clock.warn) {
+            badgesRow.appendChild(
+              makeBadge(
+                t(
+                  "diagnostics.doctor.clockSkew",
+                  "Clock skew: {min}m",
+                ).replace("{min}", String(df.clock.skewMinutes)),
+                "warn",
+              ),
+            );
+          }
+        } else if (diagState.doctorError) {
+          badgesRow.appendChild(makeBadge(diagState.doctorError, "warn"));
         }
       }
 
