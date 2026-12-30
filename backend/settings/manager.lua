@@ -223,6 +223,13 @@ function manager.get_license_key()
     return tostring(general.licenseKey or "")
 end
 
+function manager.get_auto_latest_manifest()
+    local values = manager._get_values_locked()
+    local general = values.general or {}
+    if general.autoLatestManifest == nil then return true end
+    return general.autoLatestManifest ~= false
+end
+
 function manager.get_available_locales()
     return _available_locale_codes()
 end

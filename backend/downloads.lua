@@ -17,6 +17,7 @@ local DOWNLOAD_STATE = {}
 -- leaves {"status":"downloading"} behind forever: the UI keeps polling a dead job and the
 -- in-flight guard then swallows every new click. Anything older than this is a dead attempt.
 local STALE_DOWNLOAD_SECONDS = 180
+local STALE_LATEST_SECONDS = 120
 
 local function _set_download_state(appid, update)
     if type(appid) == "string" then appid = tonumber(appid) end
@@ -51,8 +52,9 @@ function downloads.get_add_status(appid)
     local extract_dir = fs.join(dest_root, "extracted_" .. prefix)
     local job_file = fs.join(dest_root, prefix .. "_job.txt")
     local err_log = fs.join(dest_root, prefix .. "_err.log")
+    local latest_state_file = fs.join(dest_root, prefix .. "_latest_state.json")
 
-    local function cleanup_artifacts()
+    local function cleanup_artifacts(keep_latest)
         pcall(fs.remove, state_file)
         pcall(fs.remove, job_file)
         pcall(fs.remove, err_log)
@@ -60,6 +62,10 @@ function downloads.get_add_status(appid)
         pcall(fs.remove_all, extract_dir)
         pcall(fs.remove, fs.join(dest_root, prefix .. "_dl.ps1"))
         pcall(fs.remove, fs.join(dest_root, prefix .. "_dl.sh"))
+        if not keep_latest then
+            pcall(fs.remove, latest_state_file)
+            pcall(fs.remove, latest_state_file .. ".tmp")
+        end
     end
 
     if fs.exists(state_file) then
@@ -88,7 +94,7 @@ function downloads.get_add_status(appid)
                             _set_download_state(appid, { status = "failed", success = false, error = tostring(res) })
                         end
 
-                        cleanup_artifacts()
+                        cleanup_artifacts(ok and res == true)
                     elseif data.status == "failed" then
                         local err_detail = utils.read_clean_error_log(err_log)
                         logger.warn(string.format(
@@ -121,6 +127,51 @@ function downloads.get_add_status(appid)
             _set_download_state(appid, { status = "failed", success = false,
                 errorCode = "timeout",
                 error = "timeout: انتهت مهلة التنزيل - اغلقت النافذة او تعطلت، جرّب مرة ثانية" })
+        end
+    end
+
+    if fs.exists(latest_state_file) then
+        local lcontent = utils.strip_bom(m_utils.read_file(latest_state_file) or "")
+        if lcontent ~= "" and utils.looks_like_json(lcontent) then
+            local ok_l, ldata = pcall(cjson.decode, lcontent)
+            if ok_l and type(ldata) == "table" and ldata.status then
+                if ldata.status == "updating_manifests" then
+                    if _state_file_age(latest_state_file) > STALE_LATEST_SECONDS then
+                        pcall(fs.remove, latest_state_file)
+                        pcall(fs.remove, latest_state_file .. ".tmp")
+                        _set_download_state(appid, { status = "done", success = true })
+                    else
+                        _set_download_state(appid, {
+                            status = "updating_manifests",
+                            latestProgress = {
+                                buildId = tostring(ldata.buildId or ""),
+                                done = tonumber(ldata.done) or 0,
+                                total = tonumber(ldata.total) or 0,
+                            },
+                        })
+                    end
+                elseif ldata.status == "done" then
+                    pcall(fs.remove, latest_state_file)
+                    pcall(fs.remove, latest_state_file .. ".tmp")
+                    _set_download_state(appid, {
+                        status = "done",
+                        success = true,
+                        latestManifest = {
+                            buildId = tostring(ldata.buildId or ""),
+                            timeUpdated = tonumber(ldata.timeUpdated) or 0,
+                            totalDepots = tonumber(ldata.totalDepots) or 0,
+                            upgraded = tonumber(ldata.upgraded) or 0,
+                            alreadyLatest = tonumber(ldata.alreadyLatest) or 0,
+                            fallbackKept = tonumber(ldata.fallbackKept) or 0,
+                            skipped = ldata.skipped == true,
+                        },
+                    })
+                end
+            end
+        elseif _state_file_age(latest_state_file) > 5 then
+            pcall(fs.remove, latest_state_file)
+            pcall(fs.remove, latest_state_file .. ".tmp")
+            _set_download_state(appid, { status = "done", success = true })
         end
     end
 
@@ -193,6 +244,57 @@ local function _verify_bundle(appid, extract_dir)
         return { ok = false, code = "missing_manifests", have = have, need = need }
     end
     return { ok = true, code = "ok", have = have, need = need, lua_path = lua_path }
+end
+
+function downloads._launch_latest_manifest_sync(appid, api_name, installed_path)
+    local enabled = true
+    if type(settings_manager.get_auto_latest_manifest) == "function" then
+        local ok_en, val = pcall(settings_manager.get_auto_latest_manifest)
+        if ok_en and val == false then enabled = false end
+    end
+    local script_path = fs.join(paths.get_plugin_dir(), "backend", "scripts", "fetch_latest_manifests.ps1")
+    if not enabled or m_utils.getenv("OS") ~= "Windows_NT" or not fs.exists(script_path) then
+        DOWNLOAD_STATE[appid] = { status = "done", success = true, api = api_name, installedPath = installed_path }
+        return false
+    end
+
+    local steam_dir = tostring(steam_utils.detect_steam_install_path() or ""):gsub("/", "\\")
+    local dest_root = utils.ensure_temp_download_dir()
+    local latest_state = fs.join(dest_root, tostring(appid) .. "_latest_state.json")
+    for _, v in ipairs({ steam_dir, script_path, latest_state }) do
+        if v == "" or v:find('["\r\n]') then
+            DOWNLOAD_STATE[appid] = { status = "done", success = true, api = api_name, installedPath = installed_path }
+            return false
+        end
+    end
+
+    pcall(fs.remove, latest_state)
+    pcall(fs.remove, latest_state .. ".tmp")
+    local wrote = pcall(m_utils.write_file, latest_state, '{"status":"updating_manifests","done":0,"total":0}')
+    if not wrote or not fs.exists(latest_state) then
+        DOWNLOAD_STATE[appid] = { status = "done", success = true, api = api_name, installedPath = installed_path }
+        return false
+    end
+
+    DOWNLOAD_STATE[appid] = {
+        status = "updating_manifests",
+        currentApi = api_name,
+        installedPath = installed_path,
+        latestProgress = { buildId = "", done = 0, total = 0 },
+    }
+    local cmd = string.format(
+        'cmd.exe /C start "" /B powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s" -AppId "%s" -SteamDir "%s" -StateFile "%s"',
+        script_path, tostring(appid), steam_dir, latest_state
+    )
+    local ok_exec = pcall(m_utils.exec, cmd)
+    if not ok_exec then
+        pcall(fs.remove, latest_state)
+        pcall(fs.remove, latest_state .. ".tmp")
+        DOWNLOAD_STATE[appid] = { status = "done", success = true, api = api_name, installedPath = installed_path }
+        return false
+    end
+    logger.log("LatestManifest: launched async sync for appid=" .. tostring(appid))
+    return true
 end
 
 function downloads._finalize_install_lua(appid, extract_dir, dest_path, api_name)
@@ -280,7 +382,7 @@ function downloads._finalize_install_lua(appid, extract_dir, dest_path, api_name
             errorCode = "write_failed", error = "write_failed: تعذّر كتابة ملف التفعيل في مجلد Steam" })
         return false
     end
-    _set_download_state(appid, { status = "done", success = true, api = api_name })
+    downloads._launch_latest_manifest_sync(appid, api_name, target_lua)
     return true
 end
 
@@ -315,10 +417,21 @@ end
 local function _is_download_in_flight(appid)
     local dest_root = utils.ensure_temp_download_dir()
     local state_file = fs.join(dest_root, tostring(appid) .. "_state.json")
-    if not fs.exists(state_file) then return false end
-    local prev = utils.decode_json(m_utils.read_file(state_file) or "") or {}
-    return (prev.status == "downloading" or prev.status == "extracting")
-        and _state_file_age(state_file) < STALE_DOWNLOAD_SECONDS
+    if fs.exists(state_file) then
+        local prev = utils.decode_json(m_utils.read_file(state_file) or "") or {}
+        if (prev.status == "downloading" or prev.status == "extracting")
+            and _state_file_age(state_file) < STALE_DOWNLOAD_SECONDS then
+            return true
+        end
+    end
+    local latest_state = fs.join(dest_root, tostring(appid) .. "_latest_state.json")
+    if fs.exists(latest_state) then
+        local lprev = utils.decode_json(m_utils.read_file(latest_state) or "") or {}
+        if lprev.status == "updating_manifests" and _state_file_age(latest_state) < STALE_LATEST_SECONDS then
+            return true
+        end
+    end
+    return false
 end
 
 local function _launch_async_download(appid, url, dest_path, extract_dir)
@@ -592,12 +705,7 @@ function downloads._install_from_depotkeys(appid, apiName)
         return false, msg
     end
 
-    DOWNLOAD_STATE[appid] = {
-        status = "done",
-        success = true,
-        api = apiName or "DepotKeys + SteamCMD (Fallback)",
-        installedPath = target_lua,
-    }
+    downloads._launch_latest_manifest_sync(appid, apiName or "DepotKeys + SteamCMD (Fallback)", target_lua)
     logger.log("DepotKeys: Generated fallback lua -> " .. target_lua .. " (" .. tostring(#pairs_list) .. " depots)")
     return true
 end
@@ -612,6 +720,9 @@ function downloads.start_add_via_luatools_from_url(appid, url, apiName)
         logger.log("LuaTools: add already running for " .. tostring(appid) .. "; ignoring duplicate click")
         return { success = true, already = true }
     end
+    local prev_latest = fs.join(utils.ensure_temp_download_dir(), tostring(appid) .. "_latest_state.json")
+    pcall(fs.remove, prev_latest)
+    pcall(fs.remove, prev_latest .. ".tmp")
     DOWNLOAD_STATE[appid] = {}
 
     if type(url) == "string" and url:sub(1, 12) == "depotkeys://" then
@@ -656,6 +767,9 @@ function downloads.start_add_via_luatools(appid)
         logger.log("LuaTools: add already running for " .. tostring(appid) .. "; ignoring duplicate click")
         return { success = true, already = true }
     end
+    local prev_latest = fs.join(utils.ensure_temp_download_dir(), tostring(appid) .. "_latest_state.json")
+    pcall(fs.remove, prev_latest)
+    pcall(fs.remove, prev_latest .. ".tmp")
     DOWNLOAD_STATE[appid] = {}
     _set_download_state(appid, { status = "queued", bytesRead = 0, totalBytes = 0 })
 

@@ -7,7 +7,7 @@
   "use strict";
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.3.0";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.0";
   }
 
   // Inject gamepad navigation CSS
@@ -674,14 +674,14 @@
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
     window.__LUATOOLS_LOADED__ = true;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.3.0";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.0";
   }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
-  const FALLBACK_PLUGIN_VERSION = "9.3.0";
+  const FALLBACK_PLUGIN_VERSION = "9.4.0";
 
   function getPluginVersionText() {
     try {
@@ -12046,6 +12046,7 @@
               if (
                 (st.status === "downloading" ||
                   st.status === "processing" ||
+                  st.status === "updating_manifests" ||
                   st.status === "installing" ||
                   st.status === "done") &&
                 st.currentApi &&
@@ -12172,6 +12173,7 @@
               } else if (
                 (st.status === "downloading" ||
                   st.status === "processing" ||
+                  st.status === "updating_manifests" ||
                   st.status === "installing") &&
                 title
               ) {
@@ -12198,6 +12200,25 @@
                 if (st.status === "processing")
                   status.innerHTML =
                     gearIcon + "<span>" + lt("Processing package…") + "</span>";
+                if (st.status === "updating_manifests") {
+                  const lp = st.latestProgress || {};
+                  const lpTotal = Number(lp.total) || 0;
+                  const lpDone = Number(lp.done) || 0;
+                  const buildTag = lp.buildId ? " (Build " + String(lp.buildId) + ")" : "";
+                  const msgText =
+                    lpTotal > 0
+                      ? t(
+                          "add.updatingManifestsProgress",
+                          "Fetching latest update manifests ({done}/{total})…",
+                        )
+                          .replace("{done}", String(lpDone))
+                          .replace("{total}", String(lpTotal)) + buildTag
+                      : t(
+                          "add.updatingManifests",
+                          "Checking Steam for latest game update (Manifest)…",
+                        );
+                  status.innerHTML = spinner + "<span>" + msgText + "</span>";
+                }
                 if (st.status === "installing")
                   status.innerHTML =
                     gearIcon + "<span>" + lt("Installing…") + "</span>";
@@ -12216,7 +12237,12 @@
                     "</span>";
               }
               if (
-                ["downloading", "processing", "installing"].includes(st.status)
+                [
+                  "downloading",
+                  "processing",
+                  "updating_manifests",
+                  "installing",
+                ].includes(st.status)
               ) {
                 // reveal progress UI (if overlay visible)
                 if (wrap && wrap.style.display === "none")
@@ -12226,8 +12252,16 @@
                   progressInfo.style.justifyContent = "space-between";
                 }
 
-                const total = st.totalBytes || 0;
-                const read = st.bytesRead || 0;
+                let total = st.totalBytes || 0;
+                let read = st.bytesRead || 0;
+                if (st.status === "updating_manifests" && st.latestProgress) {
+                  const lpTotal = Number(st.latestProgress.total) || 0;
+                  const lpDone = Number(st.latestProgress.done) || 0;
+                  if (lpTotal > 0) {
+                    total = lpTotal;
+                    read = lpDone;
+                  }
+                }
                 let pct =
                   total > 0 ? Math.floor((read / total) * 100) : read ? 1 : 0;
                 if (pct > 100) pct = 100;
@@ -12239,7 +12273,10 @@
 
                 // Format file sizes (only if we have size data)
                 if (downloadSize) {
-                  if (total > 0) {
+                  if (st.status === "updating_manifests") {
+                    downloadSize.textContent =
+                      total > 0 ? read + " / " + total : "";
+                  } else if (total > 0) {
                     const formatBytes = (bytes) => {
                       if (bytes === 0) return "0 B";
                       const k = 1024;
@@ -12313,23 +12350,61 @@
                 if (status) {
                   const result = st.contentCheckResult;
                   status.style.textAlign = "center";
+                  let latestManifestLine = "";
+                  if (
+                    st.latestManifest &&
+                    Number(st.latestManifest.totalDepots) > 0
+                  ) {
+                    const lm = st.latestManifest;
+                    const fresh =
+                      (Number(lm.upgraded) || 0) +
+                      (Number(lm.alreadyLatest) || 0);
+                    const tot = Number(lm.totalDepots) || 0;
+                    const buildSuffix = lm.buildId
+                      ? " (Build " + String(lm.buildId) + ")"
+                      : "";
+                    if (fresh >= tot) {
+                      latestManifestLine = t(
+                        "add.latestManifestOk",
+                        "Latest update verified: {fresh}/{total} manifests{build}",
+                      )
+                        .replace("{fresh}", String(fresh))
+                        .replace("{total}", String(tot))
+                        .replace("{build}", buildSuffix);
+                    } else if (fresh > 0) {
+                      latestManifestLine = t(
+                        "add.latestManifestPartial",
+                        "Updated {fresh}/{total} manifests to latest{build}",
+                      )
+                        .replace("{fresh}", String(fresh))
+                        .replace("{total}", String(tot))
+                        .replace("{build}", buildSuffix);
+                    }
+                  }
 
                   if (!result) {
-                    status.innerText =
-                      lt("The game has been added successfully.") +
-                      "\n" +
+                    const baseDoneLines = [
+                      lt("The game has been added successfully."),
                       lt(
                         "The Steam library will refresh automatically; no restart is usually needed.",
-                      );
+                      ),
+                    ];
+                    if (latestManifestLine)
+                      baseDoneLines.push(latestManifestLine);
+                    status.innerText = baseDoneLines.join("\n");
                   } else {
                     const status_content = [
                       lt(
                         "The Steam library will refresh automatically; no restart is usually needed.",
                       ),
+                    ];
+                    if (latestManifestLine)
+                      status_content.push(latestManifestLine);
+                    status_content.push(
                       "",
                       lt("Content details =>"),
                       `\u00A0\u00A0• ${lt("Workshop: ")}${lt(result.workshop)}`,
-                    ];
+                    );
                     if (
                       result.dlc.missing.length ||
                       result.dlc.included.length

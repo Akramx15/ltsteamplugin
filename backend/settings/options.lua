@@ -39,6 +39,14 @@ options.SETTINGS_GROUPS = {
                 metadata = {yesLabel = "Yes", noLabel = "No"}
             },
             {
+                key = "autoLatestManifest",
+                label = "أحدث تحديث تلقائي (Latest Manifest)",
+                option_type = "toggle",
+                description = "عند إضافة لعبة، يتحقق ويجلب تلقائيًا أحدث ملفات Manifest من خوادم Steam لضمان آخر تحديث للعبة.",
+                default = true,
+                metadata = {yesLabel = "نعم", noLabel = "لا"}
+            },
+            {
                 key = "localSavesOnly",
                 label = "الحفظ المحلي فقط",
                 option_type = "toggle",
