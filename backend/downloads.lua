@@ -190,7 +190,26 @@ end
 local function _match_add_appid_with_key(line)
     if type(line) ~= "string" then return nil end
     local lower = line:lower()
-    return lower:match('^%s*addappid%s*%(%s*(%d+)%s*,%s*%d+%s*,%s*["\'][0-9a-f]+["\']')
+    local depot, key = lower:match('^%s*addappid%s*%(%s*(%d+)%s*,%s*%d+%s*,%s*["\']([0-9a-f]+)["\']')
+    if depot and key and #key == 64 then
+        return depot
+    end
+    return nil
+end
+
+local function _match_add_appid_for_app(line, appid_str)
+    if type(line) ~= "string" then return false end
+    local target = tostring(appid_str or "")
+    if target == "" then return false end
+    local lower = line:lower()
+    local matched = lower:match('^%s*addappid%s*%(%s*(%d+)%s*[,%)]')
+    return matched == target
+end
+
+local function _match_add_token(line)
+    if type(line) ~= "string" then return false end
+    local lower = line:lower()
+    return lower:match('^%s*addtoken%s*%(%s*%d+%s*,%s*["\']%d+["\']') ~= nil
 end
 
 local function _match_set_manifest_id(line)
@@ -224,12 +243,23 @@ local function _verify_bundle(appid, extract_dir)
     end
     if not lua_path then return { ok = false, code = "no_lua" } end
     local text = _clean_lua_text(m_utils.read_file(lua_path))
+    local appid_str = tostring(appid)
+    local has_main_app = false
+    local has_addtoken = false
     local keyed_depots = {}
     for line in text:gmatch("[^\n]+") do
+        if _match_add_appid_for_app(line, appid_str) then has_main_app = true end
+        if _match_add_token(line) then has_addtoken = true end
         local kd = _match_add_appid_with_key(line)
         if kd then keyed_depots[kd] = true end
     end
     local has_keyed_list = next(keyed_depots) ~= nil
+    if not has_main_app then
+        return { ok = false, code = "missing_appid" }
+    end
+    if not has_keyed_list and not has_addtoken then
+        return { ok = false, code = "missing_keys" }
+    end
     local need, have = 0, 0
     for line in text:gmatch("[^\n]+") do
         local depot, mid = _match_set_manifest_id(line)
@@ -305,6 +335,10 @@ function downloads._finalize_install_lua(appid, extract_dir, dest_path, api_name
         local msg
         if check.code == "no_lua" then
             msg = "no_lua: حزمة المصدر لا تحتوي على ملف تفعيل (.lua)"
+        elseif check.code == "missing_appid" then
+            msg = "missing_appid: ملف التفعيل لا يحتوي على addappid للعبة — سيتم تجربة مصدر آخر"
+        elseif check.code == "missing_keys" then
+            msg = "missing_keys: حزمة المصدر بدون مفاتيح فك تشفير (has_key=false) — سيتم تجربة مصدر آخر"
         else
             msg = string.format(
                 "missing_manifests: حزمة المصدر تنقصها ملفات مانيفست أساسية (%d من %d متوفرة)",
@@ -397,8 +431,20 @@ function downloads.get_activation_checks(appid)
     end
     local depot_cache = fs.join(base, "depotcache")
     local text = _clean_lua_text(m_utils.read_file(lua_path))
+    local appid_str = tostring(appid)
+    local has_main_app = false
+    local has_addtoken = false
+    local keyed_depots = {}
+    local keyed_count = 0
     local need, have, missing = 0, 0, {}
     for line in text:gmatch("[^\n]+") do
+        if _match_add_appid_for_app(line, appid_str) then has_main_app = true end
+        if _match_add_token(line) then has_addtoken = true end
+        local kd = _match_add_appid_with_key(line)
+        if kd and not keyed_depots[kd] then
+            keyed_depots[kd] = true
+            keyed_count = keyed_count + 1
+        end
         local depot, mid = _match_set_manifest_id(line)
         if depot and not _is_shared_redist_depot(depot) then
             need = need + 1
@@ -409,9 +455,36 @@ function downloads.get_activation_checks(appid)
             end
         end
     end
+    local valid_lua = has_main_app and (keyed_count > 0 or has_addtoken)
     return { success = true, installed = true,
              checks = { lua = true, luaPath = lua_path,
+                        hasAppId = has_main_app,
+                        keyedDepots = keyed_count,
+                        validLua = valid_lua,
                         manifests = { have = have, need = need, missing = missing } } }
+end
+
+function downloads.clear_app_state(appid)
+    if type(appid) == "string" then appid = tonumber(appid) end
+    if not appid then return false end
+    DOWNLOAD_STATE[appid] = nil
+    local dest_root = utils.ensure_temp_download_dir()
+    local prefix = tostring(appid)
+    local files = {
+        prefix .. "_state.json",
+        prefix .. "_latest_state.json",
+        prefix .. "_latest_state.json.tmp",
+        prefix .. "_job.txt",
+        prefix .. "_err.log",
+        prefix .. ".zip",
+        prefix .. "_dl.ps1",
+        prefix .. "_dl.sh",
+    }
+    for _, name in ipairs(files) do
+        pcall(fs.remove, fs.join(dest_root, name))
+    end
+    pcall(fs.remove_all, fs.join(dest_root, "extracted_" .. prefix))
+    return true
 end
 
 local function _is_download_in_flight(appid)

@@ -10,7 +10,7 @@
   "use strict";
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.0";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.1";
   }
 
   // Inject gamepad navigation CSS
@@ -677,14 +677,14 @@
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
     window.__LUATOOLS_LOADED__ = true;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.0";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.1";
   }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
-  const FALLBACK_PLUGIN_VERSION = "9.4.0";
+  const FALLBACK_PLUGIN_VERSION = "9.4.1";
 
   function getPluginVersionText() {
     try {
@@ -2242,12 +2242,28 @@
                             contentScriptQuery: "",
                           },
                         )
-                          .then(function () {
+                          .then(function (res) {
                             try {
+                              const payload =
+                                typeof res === "string" ? JSON.parse(res) : res;
+                              if (!payload || payload.success !== true) {
+                                const failureText = t(
+                                  "menu.remove.failure",
+                                  "Failed to remove LuaTools.",
+                                );
+                                const errMsg =
+                                  payload && payload.error
+                                    ? payload.error
+                                    : failureText;
+                                ShowLuaToolsAlert("LuaTools", errMsg);
+                                return;
+                              }
                               window.__LuaToolsButtonInserted = false;
                               window.__LuaToolsGameAdded = false;
+                              window.__LuaToolsActivationWarning = null;
                               window.__LuaToolsPresenceCheckInFlight = false;
                               window.__LuaToolsPresenceCheckAppId = undefined;
+                              lastPostAddInstallAppId = "";
                               addLuaToolsButton(true);
                               const successText = t(
                                 "menu.remove.success",
@@ -6483,6 +6499,22 @@
                   return;
                 }
 
+                // Success - refresh Store-page button if currently viewing this app
+                try {
+                  if (
+                    Number(getStoreAppId()) === Number(script.appid) ||
+                    Number(window.__LuaToolsCurrentAppId) === Number(script.appid)
+                  ) {
+                    window.__LuaToolsButtonInserted = false;
+                    window.__LuaToolsGameAdded = false;
+                    window.__LuaToolsActivationWarning = null;
+                    window.__LuaToolsPresenceCheckInFlight = false;
+                    window.__LuaToolsPresenceCheckAppId = undefined;
+                    lastPostAddInstallAppId = "";
+                    addLuaToolsButton(true);
+                  }
+                } catch (_) {}
+
                 // Success - remove item from list with animation
                 itemEl.style.transition = "all 0.3s ease";
                 itemEl.style.opacity = "0";
@@ -10522,10 +10554,11 @@
             : null;
         const need = manifests ? Number(manifests.need) || 0 : 0;
         const have = manifests ? Number(manifests.have) || 0 : 0;
+        const validLua = !(chk && chk.checks && chk.checks.validLua === false);
         if (
           chk &&
           chk.success &&
-          (!chk.installed || (need > 0 && have === 0))
+          (!chk.installed || !validLua || (need > 0 && have === 0))
         ) {
           window.__LuaToolsGameAdded = false;
           window.__LuaToolsActivationWarning = {
@@ -10534,11 +10567,13 @@
             need: need,
           };
           backendLog(
-            "LuaTools: existing lua missing manifests (" +
-              have +
-              "/" +
-              need +
-              "); keeping Add button visible",
+            !validLua
+              ? "LuaTools: existing lua missing appid or decryption keys; keeping Add button visible"
+              : "LuaTools: existing lua missing manifests (" +
+                  have +
+                  "/" +
+                  need +
+                  "); keeping Add button visible",
           );
           onAllowAdd();
           return;
@@ -11661,10 +11696,35 @@
                       if (!document.querySelector(".luatools-overlay")) return;
                       startDirectDownload(appid, availableSources, index + 1);
                     }, 1500);
+                  } else if (
+                    /missing_keys|missing_appid/i.test(String(errMsg || "")) &&
+                    !availableSources.some(function (s) {
+                      return (
+                        s &&
+                        typeof s.url === "string" &&
+                        s.url.startsWith("depotkeys://")
+                      );
+                    })
+                  ) {
+                    const withFallback = availableSources.concat([
+                      {
+                        name: "DepotKeys + SteamCMD (Fallback)",
+                        url: "depotkeys://" + appid,
+                      },
+                    ]);
+                    backendLog(
+                      "LuaTools: All API sources lacked appid/keys; retrying with DepotKeys + SteamCMD fallback",
+                    );
+                    setTimeout(function () {
+                      if (!document.querySelector(".luatools-overlay")) return;
+                      startDirectDownload(
+                        appid,
+                        withFallback,
+                        availableSources.length,
+                      );
+                    }, 1500);
                   }
                 };
-
-                startPolling(appid, onFailedCallback);
 
                 Promise.resolve(
                   Millennium.callServerMethod(
@@ -11700,7 +11760,9 @@
                       if (!errCode.startsWith("license_") && !isLic) {
                         onFailedCallback(errMsg);
                       }
+                      return;
                     }
+                    startPolling(appid, onFailedCallback);
                   })
                   .catch(function (err) {
                     const errMsg =

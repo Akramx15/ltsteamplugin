@@ -207,14 +207,14 @@ try {
     $infoUrl = "https://api.steamcmd.net/v1/info/$AppId"
     $infoJson = $null
     try {
-        $rawInfo = & $CurlExe -fsSL --connect-timeout 6 --max-time 12 -A "Akram/9.4.0" $infoUrl 2>$null
+        $rawInfo = & $CurlExe -fsSL --connect-timeout 6 --max-time 12 -A "Akram/9.4.1" $infoUrl 2>$null
         if ($LASTEXITCODE -eq 0 -and $rawInfo) {
             $infoJson = ($rawInfo -join "`n") | ConvertFrom-Json
         }
     } catch { $infoJson = $null }
     if (-not $infoJson) {
         try {
-            $infoJson = Invoke-RestMethod -Uri $infoUrl -TimeoutSec 12 -Headers @{ "User-Agent" = "Akram/9.4.0" }
+            $infoJson = Invoke-RestMethod -Uri $infoUrl -TimeoutSec 12 -Headers @{ "User-Agent" = "Akram/9.4.1" }
         } catch { $infoJson = $null }
     }
     if (-not $infoJson -or -not $infoJson.data -or -not $infoJson.data.$AppId -or -not $infoJson.data.$AppId.depots) {
@@ -277,6 +277,10 @@ try {
     $luaDirty = $false
 
     foreach ($item in $orderedTargets) {
+        if (-not (Test-Path -LiteralPath $luaPath -PathType Leaf)) {
+            Write-StateJson @{ status="done"; success=$true; skipped=$true; reason="deleted_during_sync"; totalDepots=$total; upgraded=$upgraded; alreadyLatest=$alreadyLatest; fallbackKept=$fallbackKept }
+            exit 0
+        }
         if ($TotalSw.ElapsedMilliseconds -ge $DeadlineMs) {
             $fallbackKept += ($total - $done)
             break
@@ -290,10 +294,10 @@ try {
             $luaDirty = $true
         } else {
             $providers = @(
-                @{ name="20770407";      url="https://20770407.xyz/manifest/$($item.depot)/$($item.gid)";                    ua="Akram/9.4.0";     timeout=6 },
-                @{ name="opensteamtool"; url="https://manifest.opensteamtool.com/$AppId/$($item.depot)/$($item.gid)";       ua="Akram/9.4.0";     timeout=5 },
+                @{ name="20770407";      url="https://20770407.xyz/manifest/$($item.depot)/$($item.gid)";                    ua="Akram/9.4.1";     timeout=6 },
+                @{ name="opensteamtool"; url="https://manifest.opensteamtool.com/$AppId/$($item.depot)/$($item.gid)";       ua="Akram/9.4.1";     timeout=5 },
                 @{ name="manifestdex";   url="https://manifest.manifestdex.com/$($item.depot)";                               ua="ManifestDeX/1.0"; timeout=5 },
-                @{ name="wudrm";         url="http://gmrc.wudrm.com/manifest/$($item.depot)";                                 ua="Akram/9.4.0";     timeout=5 }
+                @{ name="wudrm";         url="http://gmrc.wudrm.com/manifest/$($item.depot)";                                 ua="Akram/9.4.1";     timeout=5 }
             )
             $fetched = $false
             foreach ($p in $providers) {
@@ -321,10 +325,19 @@ try {
     }
 
     if ($luaDirty) {
+        if (-not (Test-Path -LiteralPath $luaPath -PathType Leaf)) {
+            Write-StateJson @{ status="done"; success=$true; skipped=$true; reason="deleted_during_sync"; totalDepots=$total; upgraded=$upgraded; alreadyLatest=$alreadyLatest; fallbackKept=$fallbackKept }
+            exit 0
+        }
         $newText = ($luaLines -join "`n") + "`n"
         if ($newText -ne ($normText.TrimEnd("`n") + "`n") -and $newText -ne $origText) {
             $luaTmp = $luaPath + ".tmp"
             [IO.File]::WriteAllText($luaTmp, $newText, $Utf8NoBom)
+            if (-not (Test-Path -LiteralPath $luaPath -PathType Leaf)) {
+                Remove-Item -LiteralPath $luaTmp -Force -EA SilentlyContinue
+                Write-StateJson @{ status="done"; success=$true; skipped=$true; reason="deleted_during_sync"; totalDepots=$total; upgraded=$upgraded; alreadyLatest=$alreadyLatest; fallbackKept=$fallbackKept }
+                exit 0
+            }
             Move-Item -LiteralPath $luaTmp -Destination $luaPath -Force
         }
     }

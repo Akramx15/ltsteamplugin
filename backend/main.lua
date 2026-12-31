@@ -548,20 +548,89 @@ function DeleteLuaToolsForApp(appid)
     if not appid or appid < 1 or appid ~= math.floor(appid) then
         return json_err("Invalid appid")
     end
+    pcall(downloads.clear_app_state, appid)
     local base = steam_utils.detect_steam_install_path()
     local target_dir = fs.join(base, "config", "stplug-in")
+    local depot_cache = fs.join(base, "depotcache")
     local candidates = {
         fs.join(target_dir, tostring(appid) .. ".lua"),
         fs.join(target_dir, tostring(appid) .. ".lua.disabled"),
     }
+    local function collect_manifest_refs(path, out_set)
+        if not fs.exists(path) then return end
+        local ok_r, raw = pcall(m_utils.read_file, path)
+        if not ok_r or type(raw) ~= "string" then return end
+        local text = utils.strip_bom(raw):gsub("\r\n", "\n"):gsub("\r", "\n")
+        for line in text:gmatch("[^\n]+") do
+            local lower = line:lower()
+            local depot, gid = lower:match('^%s*%-?%-?%s*setmanifestid%s*%(%s*(%d+)%s*,%s*["\'](%d+)["\']')
+            if not depot then
+                depot, gid = lower:match('^%s*%-?%-?%s*setmanifestid%s*%(%s*(%d+)%s*,%s*(%d+)%s*[,%)]')
+            end
+            if depot and gid then
+                local dnum = tonumber(depot)
+                if dnum and not (dnum >= 228980 and dnum <= 228990) then
+                    out_set[depot .. "_" .. gid] = true
+                end
+            end
+        end
+    end
+    local app_manifests = {}
+    for _, p in ipairs(candidates) do
+        collect_manifest_refs(p, app_manifests)
+    end
+    table.insert(candidates, fs.join(target_dir, tostring(appid) .. ".lua.tmp"))
+
     local deleted = {}
+    local failed_paths = {}
     for _, p in ipairs(candidates) do
         if fs.exists(p) then
             pcall(fs.remove, p)
-            table.insert(deleted, p)
+            if fs.exists(p) then
+                table.insert(failed_paths, p)
+            else
+                table.insert(deleted, p)
+            end
         end
     end
-    return json_ok({ success = true, deleted = deleted, count = #deleted })
+    if #failed_paths > 0 then
+        logger.warn("DeleteLuaToolsForApp: failed to remove " .. table.concat(failed_paths, ", "))
+        return json_ok({
+            success = false,
+            error = "Failed to remove: " .. table.concat(failed_paths, ", "),
+            deleted = deleted,
+            count = #deleted,
+        })
+    end
+
+    local cleaned_manifests = 0
+    if next(app_manifests) ~= nil then
+        local still_referenced = {}
+        local ok_list, entries = pcall(fs.list, target_dir)
+        if ok_list and type(entries) == "table" then
+            for _, entry in ipairs(entries) do
+                local name = tostring(entry.name or "")
+                if name:match("%.lua$") or name:match("%.lua%.disabled$") then
+                    local fpath = entry.path or fs.join(target_dir, name)
+                    collect_manifest_refs(fpath, still_referenced)
+                end
+            end
+        end
+        for key, _ in pairs(app_manifests) do
+            if not still_referenced[key] then
+                local mf_path = fs.join(depot_cache, key .. ".manifest")
+                if fs.exists(mf_path) then
+                    pcall(fs.remove, mf_path)
+                    if not fs.exists(mf_path) then
+                        cleaned_manifests = cleaned_manifests + 1
+                    end
+                end
+            end
+        end
+    end
+
+    logger.log(string.format("DeleteLuaToolsForApp: appid=%d deleted=%d manifests_cleaned=%d", appid, #deleted, cleaned_manifests))
+    return json_ok({ success = true, deleted = deleted, count = #deleted, manifestsCleaned = cleaned_manifests })
 end
 
 function CheckForFixes(appid)

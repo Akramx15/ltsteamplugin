@@ -63,7 +63,7 @@ assert.doesNotMatch(
   "done state must not schedule any auto-dismiss timer",
 );
 
-function createHarness({ overviewAfter = 1, withWizard = true } = {}) {
+function createHarness({ overviewAfter = 1, withWizard = true, withStrictWizard2026 = false } = {}) {
   let now = 1000;
   let listener = null;
   let listenerCount = 0;
@@ -113,8 +113,17 @@ function createHarness({ overviewAfter = 1, withWizard = true } = {}) {
       },
       Installs: withWizard
         ? {
-            OpenInstallWizard(appids) {
-              calls.push(["wizard", Array.from(appids)]);
+            OpenInstallWizard(appids, target) {
+              if (withStrictWizard2026 && arguments.length < 2) {
+                throw new Error(
+                  "Installs.OpenInstallWizard requires 2 arguments; only 1 given",
+                );
+              }
+              calls.push(
+                arguments.length >= 2
+                  ? ["wizard", Array.from(appids), target]
+                  : ["wizard", Array.from(appids)],
+              );
             },
           }
         : {},
@@ -179,7 +188,7 @@ async function testNativeWizardOrderAndDeduplication() {
   assert.deepEqual(actions, [
     ["main-window"],
     ["url", "steam://nav/games/details/480"],
-    ["wizard", [480]],
+    ["wizard", [480], "0"],
   ]);
   assert.equal(
     harness.calls.filter(([name]) => name === "overview").length,
@@ -386,8 +395,22 @@ async function testApplySteamAvatarNeverShowsPurpleIcon() {
   assert.equal(fetchCount, 1, "cached avatar must not require another network fetch");
 }
 
+async function testStrictWizard2026TwoArgs() {
+  const harness = createHarness({ overviewAfter: 1, withStrictWizard2026: true });
+  await harness.start();
+  await harness.send("480");
+  const wizardCalls = harness.calls.filter(([name]) => name === "wizard");
+  assert.deepEqual(wizardCalls, [["wizard", [480], "0"]]);
+  assert.equal(
+    harness.calls.filter(([name, arg]) => name === "url" && arg === "steam://install/480").length,
+    0,
+    "strict 2-arg OpenInstallWizard must succeed without falling back to steam://install/",
+  );
+}
+
 Promise.resolve()
   .then(testNativeWizardOrderAndDeduplication)
+  .then(testStrictWizard2026TwoArgs)
   .then(testProtocolFallback)
   .then(testWebkitOpenSteamInstallDialog)
   .then(testApplySteamAvatarNeverShowsPurpleIcon)

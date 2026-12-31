@@ -421,11 +421,19 @@ ExecutePluginModule();
         if (typeof SteamClient?.Installs?.OpenInstallWizard === "function") {
             try {
                 await Promise.resolve(
-                    SteamClient.Installs.OpenInstallWizard([appid.numeric]),
+                    SteamClient.Installs.OpenInstallWizard([appid.numeric], "0"),
                 );
                 return true;
             }
-            catch (_) {}
+            catch (_) {
+                try {
+                    await Promise.resolve(
+                        SteamClient.Installs.OpenInstallWizard([appid.numeric]),
+                    );
+                    return true;
+                }
+                catch (_) {}
+            }
         }
 
         return await executeSteamUrl("steam://install/" + appid.text);
