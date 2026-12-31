@@ -629,8 +629,17 @@ function DeleteLuaToolsForApp(appid)
         end
     end
 
+    if #deleted > 0 then
+        pcall(downloads.mark_session_deleted, appid)
+    end
     logger.log(string.format("DeleteLuaToolsForApp: appid=%d deleted=%d manifests_cleaned=%d", appid, #deleted, cleaned_manifests))
-    return json_ok({ success = true, deleted = deleted, count = #deleted, manifestsCleaned = cleaned_manifests })
+    return json_ok({
+        success = true,
+        deleted = deleted,
+        count = #deleted,
+        manifestsCleaned = cleaned_manifests,
+        requiresRestartToReadd = (#deleted > 0),
+    })
 end
 
 function CheckForFixes(appid)

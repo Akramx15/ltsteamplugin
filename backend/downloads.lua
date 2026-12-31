@@ -12,6 +12,21 @@ local cjson = require("json")
 
 local downloads = {}
 local DOWNLOAD_STATE = {}
+local SESSION_DELETED_APPS = {}
+local SESSION_REPAIRED_APPS = {}
+
+function downloads.mark_session_deleted(appid)
+    appid = tonumber(appid)
+    if not appid then return false end
+    SESSION_DELETED_APPS[appid] = true
+    return true
+end
+
+function downloads.needs_restart_for_app(appid)
+    appid = tonumber(appid)
+    if not appid then return false end
+    return SESSION_DELETED_APPS[appid] == true or SESSION_REPAIRED_APPS[appid] == true
+end
 
 -- The background cmd only ever writes a status word, so a window the user closed (or a reboot)
 -- leaves {"status":"downloading"} behind forever: the UI keeps polling a dead job and the
@@ -175,7 +190,11 @@ function downloads.get_add_status(appid)
         end
     end
 
-    return { success = true, state = _get_download_state(appid) }
+    local state_out = _get_download_state(appid)
+    if state_out.status == "done" then
+        state_out.needsRestart = downloads.needs_restart_for_app(appid)
+    end
+    return { success = true, state = state_out }
 end
 
 local function _clean_lua_text(raw)
@@ -210,6 +229,23 @@ local function _match_add_token(line)
     if type(line) ~= "string" then return false end
     local lower = line:lower()
     return lower:match('^%s*addtoken%s*%(%s*%d+%s*,%s*["\']%d+["\']') ~= nil
+end
+
+local function _existing_lua_needs_restart_on_overwrite(lua_path, appid)
+    if not fs.exists(lua_path) then return false end
+    local ok_r, raw = pcall(m_utils.read_file, lua_path)
+    if not ok_r or type(raw) ~= "string" or raw == "" then return true end
+    local text = _clean_lua_text(raw)
+    local appid_str = tostring(appid)
+    local has_main = false
+    local has_key_or_token = false
+    for line in text:gmatch("[^\n]+") do
+        if _match_add_appid_for_app(line, appid_str) then has_main = true end
+        if _match_add_appid_with_key(line) or _match_add_token(line) then
+            has_key_or_token = true
+        end
+    end
+    return (not has_main) or (not has_key_or_token)
 end
 
 local function _match_set_manifest_id(line)
@@ -401,6 +437,9 @@ function downloads._finalize_install_lua(appid, extract_dir, dest_path, api_name
             end
             if new_lines[#new_lines] == "" then table.remove(new_lines) end
             text = table.concat(new_lines, "\n")
+            if _existing_lua_needs_restart_on_overwrite(target_lua, appid) then
+                SESSION_REPAIRED_APPS[tonumber(appid)] = true
+            end
             wrote_lua = m_utils.write_file(target_lua, text) == true
             if wrote_lua then
                 _set_download_state(appid, { installedPath = target_lua })
@@ -771,6 +810,9 @@ function downloads._install_from_depotkeys(appid, apiName)
     end
     local lua_text = table.concat(lines, "\n") .. "\n"
 
+    if _existing_lua_needs_restart_on_overwrite(target_lua, appid) then
+        SESSION_REPAIRED_APPS[tonumber(appid)] = true
+    end
     local wrote = m_utils.write_file(target_lua, lua_text) == true
     if not wrote or not fs.exists(target_lua) then
         local msg = "write_failed: تعذّر كتابة ملف التفعيل في مجلد Steam"

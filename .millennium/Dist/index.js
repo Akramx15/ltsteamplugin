@@ -406,7 +406,17 @@ ExecutePluginModule();
     }
 
     async function openInstallWizard(appid) {
-        await waitForLibraryApp(appid.numeric);
+        const appeared = await waitForLibraryApp(appid.numeric);
+        if (!appeared) {
+            try {
+                MainWindowBrowserManager?.m_browser?.PostMessage?.(
+                    CHANNEL,
+                    JSON.stringify({ type: "restart_required", appid: appid.text }),
+                );
+            }
+            catch (_) {}
+            return false;
+        }
 
         try {
             if (typeof SteamClient?.UI?.EnsureMainWindowCreated === "function") {

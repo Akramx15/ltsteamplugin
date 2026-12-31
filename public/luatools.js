@@ -7,7 +7,7 @@
   "use strict";
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.1";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.2";
   }
 
   // Inject gamepad navigation CSS
@@ -674,14 +674,14 @@
   if (typeof window !== "undefined") {
     if (window.__LUATOOLS_LOADED__) return;
     window.__LUATOOLS_LOADED__ = true;
-    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.1";
+    window.__LUATOOLS_RUNTIME_VERSION__ = "9.4.2";
   }
 
   // Display-only local rebrand. Keep the legacy name and internal ID for compatibility.
   const INTERNAL_PLUGIN_ID = "luatools";
   const LEGACY_BRAND = "LuaTools";
   const DEFAULT_DISPLAY_BRAND = "Akram's";
-  const FALLBACK_PLUGIN_VERSION = "9.4.1";
+  const FALLBACK_PLUGIN_VERSION = "9.4.2";
 
   function getPluginVersionText() {
     try {
@@ -7648,6 +7648,88 @@
   const POST_ADD_INSTALL_CHANNEL = "Akram.PostAdd.Install.v1";
   let lastPostAddInstallAppId = "";
 
+  function triggerSteamRestartFromModal(buttonEl) {
+    if (buttonEl) {
+      buttonEl.disabled = true;
+      buttonEl.style.opacity = "0.7";
+      buttonEl.style.pointerEvents = "none";
+      buttonEl.innerHTML =
+        '<i class="fa-solid fa-spinner fa-spin" style="margin-inline-end:6px;"></i><span>' +
+        t("add.restartingSteam", "Restarting Steam...") +
+        "</span>";
+    }
+    try {
+      Promise.resolve(
+        Millennium.callServerMethod(INTERNAL_PLUGIN_ID, "RestartSteam", {
+          contentScriptQuery: "",
+        }),
+      ).catch(function (err) {
+        if (buttonEl) {
+          buttonEl.disabled = false;
+          buttonEl.style.opacity = "1";
+          buttonEl.style.pointerEvents = "";
+          buttonEl.innerHTML =
+            '<i class="fa-solid fa-rotate-right" style="margin-inline-end:6px;"></i><span>' +
+            t("add.restartSteamNow", "Restart Steam Now") +
+            "</span>";
+        }
+        ShowLuaToolsAlert(
+          getDisplayBrand(),
+          String((err && err.message) || err || lt("Failed to restart Steam")),
+        );
+      });
+    } catch (err) {
+      if (buttonEl) {
+        buttonEl.disabled = false;
+        buttonEl.style.opacity = "1";
+        buttonEl.style.pointerEvents = "";
+        buttonEl.innerHTML =
+          '<i class="fa-solid fa-rotate-right" style="margin-inline-end:6px;"></i><span>' +
+          t("add.restartSteamNow", "Restart Steam Now") +
+          "</span>";
+      }
+      ShowLuaToolsAlert(
+        getDisplayBrand(),
+        String((err && err.message) || err || lt("Failed to restart Steam")),
+      );
+    }
+  }
+
+  try {
+    if (
+      !window.__LuaToolsPostAddRestartListener &&
+      typeof SteamClient !== "undefined" &&
+      SteamClient &&
+      SteamClient.BrowserView &&
+      typeof SteamClient.BrowserView.RegisterForMessageFromParent === "function"
+    ) {
+      window.__LuaToolsPostAddRestartListener = true;
+      SteamClient.BrowserView.RegisterForMessageFromParent(function (
+        messageId,
+        rawData,
+      ) {
+        if (messageId !== POST_ADD_INSTALL_CHANNEL) return;
+        try {
+          const msg =
+            typeof rawData === "string" ? JSON.parse(rawData) : rawData;
+          if (msg && msg.type === "restart_required") {
+            showLuaToolsConfirm(
+              getDisplayBrand(),
+              t(
+                "add.restartRequiredPrompt",
+                'The game files were added successfully, but Steam needs a quick restart to refresh its library license (prevents the "No licenses" error). Restart Steam now?',
+              ),
+              function () {
+                triggerSteamRestartFromModal(null);
+              },
+              function () {},
+            );
+          }
+        } catch (_) {}
+      });
+    }
+  } catch (_) {}
+
   function openSteamInstallDialog(appid) {
     const normalizedAppid = String(appid || "").trim();
     if (!/^[1-9][0-9]{0,9}$/.test(normalizedAppid)) return false;
@@ -12043,8 +12125,8 @@
     const row = hideBtn && hideBtn.parentElement;
     if (!row) return;
     const selector = keepSettings
-      ? ".luatools-go-game-btn"
-      : ".luatools-open-settings-btn, .luatools-go-game-btn";
+      ? ".luatools-go-game-btn, .luatools-restart-steam-btn"
+      : ".luatools-open-settings-btn, .luatools-go-game-btn, .luatools-restart-steam-btn";
     row.querySelectorAll(selector).forEach(function (el) {
       el.remove();
     });
@@ -12408,6 +12490,7 @@
                   title.appendChild(checkText);
                 }
 
+                const needsRestart = st.needsRestart === true;
                 // Build status content
                 if (status) {
                   const result = st.contentCheckResult;
@@ -12444,22 +12527,27 @@
                     }
                   }
 
-                  if (!result) {
-                    const baseDoneLines = [
-                      lt("The game has been added successfully."),
-                      lt(
+                  const refreshHintLine = needsRestart
+                    ? t(
+                        "add.restartRequiredReadd",
+                        'Game re-added successfully!\nBecause this game was removed or repaired during this Steam session, restart Steam once to refresh the license and avoid Steam\'s "No licenses" error.',
+                      )
+                    : lt(
                         "The Steam library will refresh automatically; no restart is usually needed.",
-                      ),
-                    ];
+                      );
+
+                  if (!result) {
+                    const baseDoneLines = needsRestart
+                      ? [refreshHintLine]
+                      : [
+                          lt("The game has been added successfully."),
+                          refreshHintLine,
+                        ];
                     if (latestManifestLine)
                       baseDoneLines.push(latestManifestLine);
                     status.innerText = baseDoneLines.join("\n");
                   } else {
-                    const status_content = [
-                      lt(
-                        "The Steam library will refresh automatically; no restart is usually needed.",
-                      ),
-                    ];
+                    const status_content = [refreshHintLine];
                     if (latestManifestLine)
                       status_content.push(latestManifestLine);
                     status_content.push(
@@ -12556,6 +12644,35 @@
                       openSteamInstallDialog(appid);
                       if (overlay && overlay.parentElement) overlay.remove();
                     };
+                    btnRow
+                      .querySelectorAll(".luatools-restart-steam-btn")
+                      .forEach(function (el) {
+                        el.remove();
+                      });
+                    if (needsRestart) {
+                      goGameBtn.style.display = "none";
+                      const restartBtn = document.createElement("button");
+                      restartBtn.type = "button";
+                      restartBtn.className =
+                        "luatools-btn primary luatools-restart-steam-btn Focusable";
+                      restartBtn.tabIndex = 0;
+                      restartBtn.style.cssText =
+                        "min-width:170px;display:flex;align-items:center;justify-content:center;text-align:center;";
+                      restartBtn.innerHTML =
+                        '<i class="fa-solid fa-rotate-right" style="margin-inline-end:6px;"></i><span>' +
+                        t("add.restartSteamNow", "Restart Steam Now") +
+                        "</span>";
+                      restartBtn.onclick = function (e) {
+                        if (e) {
+                          if (typeof e.preventDefault === "function")
+                            e.preventDefault();
+                          if (typeof e.stopPropagation === "function")
+                            e.stopPropagation();
+                        }
+                        triggerSteamRestartFromModal(restartBtn);
+                      };
+                      btnRow.insertBefore(restartBtn, hideBtn);
+                    }
                   }
                   hideBtn.className =
                     "luatools-btn luatools-hide-btn Focusable";

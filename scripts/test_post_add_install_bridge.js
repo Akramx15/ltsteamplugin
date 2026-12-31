@@ -98,6 +98,9 @@ function createHarness({ overviewAfter = 1, withWizard = true, withStrictWizard2
           listenerCount += 1;
           listener = callback;
         },
+        PostMessage(channel, payload) {
+          calls.push(["postMessage", channel, JSON.parse(payload)]);
+        },
       },
     },
     SteamClient: {
@@ -408,9 +411,42 @@ async function testStrictWizard2026TwoArgs() {
   );
 }
 
+async function testMissingLibraryAppRequestsRestartInsteadOfNoLicenses() {
+  const harness = createHarness({
+    overviewAfter: 999,
+    withStrictWizard2026: true,
+  });
+  await harness.start();
+  await harness.send("367520");
+
+  assert.equal(
+    harness.calls.filter(([name]) => name === "wizard").length,
+    0,
+    "must not call OpenInstallWizard when app is absent from Steam library",
+  );
+  assert.equal(
+    harness.calls.filter(
+      ([name, arg]) => name === "url" && arg === "steam://install/367520",
+    ).length,
+    0,
+    "must not fire steam://install/ when app is absent from Steam library",
+  );
+  assert.deepEqual(
+    harness.calls.filter(([name]) => name === "postMessage"),
+    [
+      [
+        "postMessage",
+        "Akram.PostAdd.Install.v1",
+        { type: "restart_required", appid: "367520" },
+      ],
+    ],
+  );
+}
+
 Promise.resolve()
   .then(testNativeWizardOrderAndDeduplication)
   .then(testStrictWizard2026TwoArgs)
+  .then(testMissingLibraryAppRequestsRestartInsteadOfNoLicenses)
   .then(testProtocolFallback)
   .then(testWebkitOpenSteamInstallDialog)
   .then(testApplySteamAvatarNeverShowsPurpleIcon)
